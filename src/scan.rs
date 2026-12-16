@@ -198,24 +198,16 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
                 by_fp.insert(f.fingerprint.clone(), f);
             }
             Some(existing) => {
-                if existing.engine != f.engine
-                    && !existing.also_reported_by.contains(&f.engine)
-                {
-                    existing.also_reported_by.push(f.engine);
-                }
                 // Keep the worst severity: under-reporting is the costlier error.
+                // Whichever row loses still contributes its engine and any
+                // detail the winner lacks.
                 if f.severity > existing.severity {
-                    let keep = std::mem::replace(existing, f);
-                    existing.also_reported_by = keep.also_reported_by.clone();
-                    if !existing.also_reported_by.contains(&keep.engine) {
-                        existing.also_reported_by.push(keep.engine);
-                    }
-                }
-                // Fill gaps from whichever engine gave more detail.
-                if existing.remediation.is_none() {
-                    existing.remediation = by_fp
-                        .get(&existing.fingerprint)
-                        .and_then(|_| None::<String>);
+                    let loser = std::mem::replace(existing, f);
+                    existing.also_reported_by = loser.also_reported_by;
+                    absorb(existing, loser.engine, loser.remediation, loser.description, loser.reference, loser.snippet);
+                } else {
+                    let engine = f.engine;
+                    absorb(existing, engine, f.remediation, f.description, f.reference, f.snippet);
                 }
             }
         }
@@ -228,6 +220,34 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
             .then(a.line.cmp(&b.line))
     });
     out
+}
+
+/// Folds a duplicate's engine and any detail the surviving finding is missing.
+/// Engines differ a lot in how much context they give; taking the union means a
+/// terse report does not hide a useful remediation note from another engine.
+fn absorb(
+    into: &mut Finding,
+    engine: EngineId,
+    remediation: Option<String>,
+    description: String,
+    reference: Option<String>,
+    snippet: Option<String>,
+) {
+    if into.engine != engine && !into.also_reported_by.contains(&engine) {
+        into.also_reported_by.push(engine);
+    }
+    if into.remediation.is_none() {
+        into.remediation = remediation;
+    }
+    if into.description.trim().is_empty() {
+        into.description = description;
+    }
+    if into.reference.is_none() {
+        into.reference = reference;
+    }
+    if into.snippet.is_none() {
+        into.snippet = snippet;
+    }
 }
 
 /// Reads a few lines of context around each finding. Engines that report only a
@@ -315,6 +335,20 @@ mod tests {
         assert_eq!(out[0].severity, Severity::High);
         assert_eq!(out[0].engine, EngineId::Semgrep);
         assert!(out[0].also_reported_by.contains(&EngineId::Sonar));
+    }
+
+    #[test]
+    fn merge_takes_the_union_of_detail() {
+        let mut a = f(EngineId::Sonar, Severity::High, "abc");
+        a.remediation = None;
+        let mut b = f(EngineId::Semgrep, Severity::Medium, "abc");
+        b.remediation = Some("upgrade it".into());
+        let out = merge(vec![a, b]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].severity, Severity::High);
+        // The less severe duplicate still contributed its fix advice.
+        assert_eq!(out[0].remediation.as_deref(), Some("upgrade it"));
+        assert!(out[0].also_reported_by.contains(&EngineId::Semgrep));
     }
 
     #[test]
