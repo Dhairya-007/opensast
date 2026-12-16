@@ -7,6 +7,7 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
@@ -21,11 +22,45 @@ pub struct Sonar {
     http: reqwest::Client,
 }
 
+/// Who a token belongs to.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SonarUser {
+    pub login: String,
+    pub name: String,
+    /// Listing projects server-wide needs admin; without it we fall back to the
+    /// projects this user can browse.
+    pub is_admin: bool,
+}
+
+/// A project as SonarQube knows it. Note there is no source path here —
+/// SonarQube stores analysis results, not the code, so OpenSAST has to be told
+/// separately where a project's source lives before it can re-scan it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct SonarProject {
+    pub key: String,
+    pub name: String,
+    pub last_analysis: Option<String>,
+    pub visibility: Option<String>,
+}
+
 impl Sonar {
     pub fn new(cfg: &Config) -> Sonar {
         Sonar {
             base: cfg.sonar_url.trim_end_matches('/').to_string(),
             token: cfg.sonar_token.clone(),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(60))
+                .build()
+                .expect("building HTTP client"),
+        }
+    }
+
+    /// A client for credentials that are not (yet) in the config — used to check
+    /// a token before storing it.
+    pub fn with(url: &str, token: Option<String>) -> Sonar {
+        Sonar {
+            base: url.trim_end_matches('/').to_string(),
+            token,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(60))
                 .build()
@@ -216,6 +251,144 @@ impl Sonar {
             },
             Err(_) => false,
         }
+    }
+
+    /// Identifies the token's owner. Unlike `/api/authentication/validate`, this
+    /// endpoint answers 401 for a bad token, so it is a reliable sign-in check.
+    pub async fn current_user(&self) -> Result<SonarUser> {
+        let res = self
+            .get("/api/users/current")
+            .send()
+            .await
+            .context("could not reach SonarQube")?;
+        if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+            bail!("that token was rejected by SonarQube");
+        }
+        if !res.status().is_success() {
+            bail!("SonarQube returned HTTP {} for /api/users/current", res.status());
+        }
+        let v: Value = res.json().await?;
+        if !v["isLoggedIn"].as_bool().unwrap_or(false) {
+            bail!("that token is not associated with a logged-in user");
+        }
+        let is_admin = v["permissions"]["global"]
+            .as_array()
+            .map(|a| a.iter().any(|p| p.as_str() == Some("admin")))
+            .unwrap_or(false);
+        Ok(SonarUser {
+            login: v["login"].as_str().unwrap_or_default().to_string(),
+            name: v["name"]
+                .as_str()
+                .unwrap_or_else(|| v["login"].as_str().unwrap_or("unknown"))
+                .to_string(),
+            is_admin,
+        })
+    }
+
+    /// Lists projects. `/api/projects/search` carries the last analysis date but
+    /// needs admin, so non-admin tokens fall back to `/api/components/search`,
+    /// which any user with browse permission can call.
+    pub async fn projects(&self) -> Result<Vec<SonarProject>> {
+        let mut out = vec![];
+        let mut page = 1;
+        let mut endpoint = "/api/projects/search";
+
+        loop {
+            let res = self
+                .get(&format!("{endpoint}?ps=500&p={page}"))
+                .send()
+                .await
+                .context("could not reach SonarQube")?;
+
+            if res.status() == reqwest::StatusCode::FORBIDDEN && endpoint.contains("projects") {
+                // Not an admin: retry with the endpoint that does not need it.
+                endpoint = "/api/components/search";
+                page = 1;
+                out.clear();
+                continue;
+            }
+            if res.status() == reqwest::StatusCode::UNAUTHORIZED {
+                bail!("SonarQube rejected the stored token; sign in again");
+            }
+            if !res.status().is_success() {
+                bail!("SonarQube returned HTTP {} listing projects", res.status());
+            }
+
+            let v: Value = res.json().await?;
+            let items = match v["components"].as_array() {
+                Some(a) if !a.is_empty() => a.clone(),
+                _ => break,
+            };
+            for c in &items {
+                if c["qualifier"].as_str().unwrap_or("TRK") != "TRK" {
+                    continue;
+                }
+                let key = c["key"].as_str().unwrap_or_default().to_string();
+                if key.is_empty() {
+                    continue;
+                }
+                out.push(SonarProject {
+                    name: c["name"].as_str().unwrap_or(&key).to_string(),
+                    key,
+                    last_analysis: c["lastAnalysisDate"].as_str().map(String::from),
+                    visibility: c["visibility"].as_str().map(String::from),
+                });
+            }
+
+            let total = v["paging"]["total"].as_u64().unwrap_or(0);
+            if (page as u64) * 500 >= total {
+                break;
+            }
+            page += 1;
+        }
+
+        out.sort_by(|a, b| {
+            // Most recently analyzed first; never-analyzed last.
+            b.last_analysis
+                .cmp(&a.last_analysis)
+                .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        Ok(out)
+    }
+
+    /// SonarQube's own numbers for a project. Best-effort: a project that has
+    /// never been analyzed has none, which is not an error.
+    pub async fn measures(&self, key: &str) -> BTreeMap<String, String> {
+        const METRICS: &str =
+            "ncloc,vulnerabilities,bugs,security_hotspots,code_smells,coverage,duplicated_lines_density";
+        let mut out = BTreeMap::new();
+        let Ok(res) = self
+            .get(&format!(
+                "/api/measures/component?component={key}&metricKeys={METRICS}"
+            ))
+            .send()
+            .await
+        else {
+            return out;
+        };
+        let Ok(v) = res.json::<Value>().await else {
+            return out;
+        };
+        for m in v["component"]["measures"].as_array().into_iter().flatten() {
+            if let (Some(k), Some(val)) = (m["metric"].as_str(), m["value"].as_str()) {
+                out.insert(k.to_string(), val.to_string());
+            }
+        }
+        out
+    }
+
+    /// The project's SonarQube quality gate: OK, ERROR, or None when it has
+    /// never been analyzed.
+    pub async fn quality_gate(&self, key: &str) -> Option<String> {
+        let res = self
+            .get(&format!(
+                "/api/qualitygates/project_status?projectKey={key}"
+            ))
+            .send()
+            .await
+            .ok()?;
+        let v = res.json::<Value>().await.ok()?;
+        v["projectStatus"]["status"].as_str().map(String::from)
     }
 
     /// Creating a project that already exists is not an error worth surfacing.

@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -248,6 +249,63 @@ impl Store {
         Ok(rows)
     }
 
+    /// Records where a project's source lives, so re-scans need no retyping.
+    pub async fn set_project_path(&self, key: &str, path: &str) -> Result<()> {
+        let c = self.conn.lock().await;
+        c.execute(
+            "INSERT INTO project_paths (project_key, path, updated_at) VALUES (?1,?2,?3)
+             ON CONFLICT(project_key) DO UPDATE SET path=excluded.path, updated_at=excluded.updated_at",
+            params![key, path, crate::now()],
+        )?;
+        Ok(())
+    }
+
+    pub async fn project_path(&self, key: &str) -> Result<Option<String>> {
+        let c = self.conn.lock().await;
+        Ok(c.query_row(
+            "SELECT path FROM project_paths WHERE project_key=?1",
+            params![key],
+            |r| r.get(0),
+        )
+        .optional()?)
+    }
+
+    pub async fn project_paths(&self) -> Result<BTreeMap<String, String>> {
+        let c = self.conn.lock().await;
+        let mut stmt = c.prepare("SELECT project_key, path FROM project_paths")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub async fn forget_project_path(&self, key: &str) -> Result<()> {
+        let c = self.conn.lock().await;
+        c.execute("DELETE FROM project_paths WHERE project_key=?1", params![key])?;
+        Ok(())
+    }
+
+    /// The most recent OpenSAST scan for a project, so the UI can show its own
+    /// result next to SonarQube's.
+    pub async fn latest_scan_for(&self, project: &str) -> Result<Option<Scan>> {
+        let c = self.conn.lock().await;
+        let found: Option<String> = c
+            .query_row(
+                "SELECT id FROM scans WHERE project=?1 ORDER BY started_at DESC, rowid DESC LIMIT 1",
+                params![project],
+                |r| r.get(0),
+            )
+            .optional()?;
+        drop(c);
+        match found {
+            Some(id) => self.scan(&id).await,
+            None => Ok(None),
+        }
+    }
+
     pub async fn delete_scan(&self, id: &str) -> Result<()> {
         let c = self.conn.lock().await;
         c.execute("DELETE FROM scans WHERE id=?1", params![id])?;
@@ -383,6 +441,15 @@ CREATE TABLE IF NOT EXISTS logs (
     line    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS logs_scan ON logs(scan_id);
+
+-- Where each SonarQube project's source lives on this machine. SonarQube keeps
+-- analysis results, not code, so nothing on the server can tell us this; it is
+-- set once per project and then every re-scan is one click.
+CREATE TABLE IF NOT EXISTS project_paths (
+    project_key TEXT PRIMARY KEY,
+    path        TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
 "#;
 
 #[cfg(test)]

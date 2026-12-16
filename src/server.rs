@@ -9,7 +9,7 @@ use axum::{
     extract::{Path as AxPath, Query, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use include_dir::{include_dir, Dir};
@@ -34,6 +34,8 @@ static WEB: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web");
 pub struct AppState {
     pub store: Store,
     pub cfg: Arc<RwLock<Config>>,
+    /// Needed to persist the token on sign-in.
+    pub state_dir: PathBuf,
     /// Scans are heavy; queue rather than thrash the machine.
     pub slots: Arc<Semaphore>,
 }
@@ -65,6 +67,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/health", get(health))
         .route("/api/engines", get(list_engines))
         .route("/api/stack", get(stack_status))
+        .route("/api/auth", get(auth_status).post(sign_in).delete(sign_out))
+        .route("/api/projects", get(list_projects))
+        .route("/api/projects/:key/path", post(set_project_path))
+        .route("/api/projects/:key/scan", post(scan_project))
+        .route("/api/codebases", post(add_codebase))
+        .route("/api/images", get(list_images).post(pull_images))
         .route("/api/scans", get(list_scans).post(create_scan))
         .route("/api/scans/:id", get(get_scan).delete(delete_scan))
         .route("/api/scans/:id/findings", get(get_findings))
@@ -149,6 +157,409 @@ async fn stack_status(State(st): State<AppState>) -> impl IntoResponse {
     }))
 }
 
+// -------------------------------------------------------------- sign-in ---
+
+/// Never returns the token itself: it is write-only from the browser's point of
+/// view. Anyone who can read it back could analyze or alter SonarQube directly.
+async fn auth_status(State(st): State<AppState>) -> ApiResult<impl IntoResponse> {
+    let cfg = st.cfg.read().await.clone();
+    let sonar = Sonar::new(&cfg);
+    let (signed_in, user, error) = match cfg.sonar_token {
+        None => (false, None, None),
+        Some(_) => match sonar.current_user().await {
+            Ok(u) => (true, Some(u), None),
+            Err(e) => (false, None, Some(format!("{e}"))),
+        },
+    };
+    Ok(Json(json!({
+        "signed_in": signed_in,
+        "user": user,
+        "error": error,
+        "sonar_url": cfg.sonar_url,
+    })))
+}
+
+#[derive(Deserialize)]
+struct SignIn {
+    token: String,
+    /// Lets someone point at an existing SonarQube rather than the bundled one.
+    #[serde(default)]
+    url: Option<String>,
+}
+
+async fn sign_in(
+    State(st): State<AppState>,
+    Json(body): Json<SignIn>,
+) -> ApiResult<impl IntoResponse> {
+    let token = body.token.trim().to_string();
+    if token.is_empty() {
+        return Err(anyhow::anyhow!("no token given").into());
+    }
+
+    let current_url = st.cfg.read().await.sonar_url.clone();
+    let url = body
+        .url
+        .map(|u| u.trim().trim_end_matches('/').to_string())
+        .filter(|u| !u.is_empty())
+        .unwrap_or(current_url);
+
+    // Verify before storing, so a typo cannot lock the dashboard out of a
+    // working instance.
+    let probe = Sonar::with(&url, Some(token.clone()));
+    let user = probe.current_user().await?;
+
+    {
+        let mut cfg = st.cfg.write().await;
+        cfg.sonar_url = url.clone();
+        cfg.sonar_token = Some(token);
+        // A user-supplied token is not the generated admin one; forget the
+        // password we no longer own.
+        cfg.save(&st.state_dir)?;
+    }
+
+    Ok(Json(json!({ "signed_in": true, "user": user, "sonar_url": url })))
+}
+
+async fn sign_out(State(st): State<AppState>) -> ApiResult<impl IntoResponse> {
+    let mut cfg = st.cfg.write().await;
+    cfg.sonar_token = None;
+    cfg.save(&st.state_dir)?;
+    Ok(Json(json!({ "signed_in": false })))
+}
+
+// ------------------------------------------------------------- projects ---
+
+async fn list_projects(State(st): State<AppState>) -> ApiResult<Response> {
+    let cfg = st.cfg.read().await.clone();
+    if cfg.sonar_token.is_none() {
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "not signed in to SonarQube" })),
+        )
+            .into_response());
+    }
+
+    let sonar = Sonar::new(&cfg);
+    let projects = sonar.projects().await?;
+    let bindings = st.store.project_paths().await?;
+
+    let mut out = Vec::with_capacity(projects.len());
+    for p in projects {
+        // SonarQube's own numbers, plus OpenSAST's last run of the same project.
+        let measures = sonar.measures(&p.key).await;
+        let gate = sonar.quality_gate(&p.key).await;
+        let path = bindings.get(&p.key).cloned();
+        let last = st.store.latest_scan_for(&p.name).await?;
+
+        out.push(json!({
+            "key": p.key,
+            "name": p.name,
+            "last_analysis": p.last_analysis,
+            "visibility": p.visibility,
+            "sonar_gate": gate,
+            "measures": measures,
+            // Without a path OpenSAST cannot re-scan: SonarQube does not store
+            // the source, only the results.
+            "path": path,
+            "scannable": path.is_some(),
+            "last_opensast_scan": last,
+        }));
+    }
+    Ok(Json(json!({ "projects": out })).into_response())
+}
+
+#[derive(Deserialize)]
+struct SetPath {
+    path: String,
+}
+
+async fn set_project_path(
+    State(st): State<AppState>,
+    AxPath(key): AxPath<String>,
+    Json(body): Json<SetPath>,
+) -> ApiResult<impl IntoResponse> {
+    let raw = body.path.trim();
+    if raw.is_empty() {
+        st.store.forget_project_path(&key).await?;
+        return Ok(Json(json!({ "path": null })));
+    }
+    let path = PathBuf::from(shellexpand_tilde(raw));
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", path.display()))?;
+    if !canonical.is_dir() {
+        return Err(anyhow::anyhow!("{} is not a directory", canonical.display()).into());
+    }
+    let shown = canonical.display().to_string();
+    st.store.set_project_path(&key, &shown).await?;
+    Ok(Json(json!({ "path": shown })))
+}
+
+#[derive(Deserialize)]
+struct RescanBody {
+    #[serde(default)]
+    engines: Option<Vec<String>>,
+}
+
+/// Re-scans a SonarQube project using its bound path. The scan is recorded under
+/// the project's SonarQube name so its history lines up in both tools.
+async fn scan_project(
+    State(st): State<AppState>,
+    AxPath(key): AxPath<String>,
+    body: Option<Json<RescanBody>>,
+) -> ApiResult<Response> {
+    let Some(path) = st.store.project_path(&key).await? else {
+        return Ok((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "no source path is set for `{key}`. SonarQube stores analysis results, not \
+                     code, so OpenSAST needs to be told where this project's source lives."
+                )
+            })),
+        )
+            .into_response());
+    };
+
+    let canonical = PathBuf::from(&path)
+        .canonicalize()
+        .map_err(|e| anyhow::anyhow!("the stored path {path} is no longer readable: {e}"))?;
+
+    let cfg = st.cfg.read().await.clone();
+    let requested = body
+        .and_then(|b| b.0.engines)
+        .unwrap_or_else(|| cfg.engines.clone());
+    let engine_ids: Vec<EngineId> = requested.iter().filter_map(|e| EngineId::parse(e)).collect();
+    if engine_ids.is_empty() {
+        return Err(anyhow::anyhow!("no valid engines selected").into());
+    }
+
+    let req = ScanRequest {
+        project: key.clone(),
+        path: canonical,
+        engines: engine_ids,
+    };
+    let record = scan::new_scan(&req);
+    let id = record.id.clone();
+    st.store.create_scan(&record).await?;
+    spawn_scan(st, req, id.clone());
+
+    Ok((StatusCode::ACCEPTED, Json(Created { id })).into_response())
+}
+
+// ------------------------------------------------------------ codebases ---
+
+#[derive(Deserialize)]
+struct AddCodebase {
+    /// A git URL to clone, or a path already on this machine. Exactly one.
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    /// Start scanning as soon as it is ready.
+    #[serde(default)]
+    scan: bool,
+}
+
+/// Registers a codebase: clones it if given a URL, binds it to a SonarQube
+/// project key, and optionally starts the first scan.
+async fn add_codebase(
+    State(st): State<AppState>,
+    Json(body): Json<AddCodebase>,
+) -> ApiResult<Response> {
+    let (source, derived_name) = match (&body.url, &body.path) {
+        (Some(url), None) if !url.trim().is_empty() => {
+            let url = url.trim().to_string();
+            crate::vcs::validate_url(&url)?;
+            let name = crate::vcs::repo_name(&url);
+            // Cloning takes long enough that doing it inline would time the
+            // request out, so it runs as part of the scan job instead.
+            (CodebaseSource::Clone(url), name)
+        }
+        (None, Some(path)) if !path.trim().is_empty() => {
+            let p = PathBuf::from(shellexpand_tilde(path.trim()));
+            let canonical = p
+                .canonicalize()
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", p.display()))?;
+            if !canonical.is_dir() {
+                return Err(anyhow::anyhow!("{} is not a directory", canonical.display()).into());
+            }
+            let name = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "project".into());
+            (CodebaseSource::Local(canonical), name)
+        }
+        _ => {
+            return Err(anyhow::anyhow!("give either a repository URL or a local path").into());
+        }
+    };
+
+    let project = body
+        .project
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+        .unwrap_or(derived_name);
+    let key = scan::project_key(&project);
+
+    match source {
+        CodebaseSource::Local(path) => {
+            let shown = path.display().to_string();
+            st.store.set_project_path(&key, &shown).await?;
+            let scan_id = if body.scan {
+                Some(start_scan_for(&st, &key, path).await?)
+            } else {
+                None
+            };
+            Ok(Json(json!({
+                "key": key,
+                "project": project,
+                "path": shown,
+                "scan_id": scan_id,
+            }))
+            .into_response())
+        }
+        CodebaseSource::Clone(url) => {
+            // Record the scan up front so the browser gets an id and can follow
+            // the clone in the same log stream as the analysis.
+            let repos = st.state_dir.join("repos");
+            let cfg = st.cfg.read().await.clone();
+            let engine_ids: Vec<EngineId> =
+                cfg.engines.iter().filter_map(|e| EngineId::parse(e)).collect();
+
+            let placeholder = ScanRequest {
+                project: key.clone(),
+                path: st.state_dir.clone(),
+                engines: engine_ids.clone(),
+            };
+            let record = scan::new_scan(&placeholder);
+            let scan_id = record.id.clone();
+            st.store.create_scan(&record).await?;
+            st.store
+                .append_log(&scan_id, &format!("queued clone of {url}"))
+                .await?;
+
+            let bg = st.clone();
+            let bg_id = scan_id.clone();
+            let bg_key = key.clone();
+            tokio::spawn(async move {
+                let _permit = match bg.slots.clone().acquire_owned().await {
+                    Ok(p) => p,
+                    Err(_) => return,
+                };
+                let log_store = bg.store.clone();
+                let log_id = bg_id.clone();
+                let logger = move |m: &str| {
+                    let s = log_store.clone();
+                    let i = log_id.clone();
+                    let m = m.to_string();
+                    tokio::spawn(async move {
+                        let _ = s.append_log(&i, &m).await;
+                    });
+                };
+
+                let dest = match crate::vcs::clone_or_update(&url, &repos, logger).await {
+                    Ok(d) => d,
+                    Err(e) => {
+                        let _ = bg.store.append_log(&bg_id, &format!("{e:#}")).await;
+                        let _ = bg
+                            .store
+                            .set_status(&bg_id, ScanStatus::Error, Some(&format!("{e:#}")))
+                            .await;
+                        return;
+                    }
+                };
+
+                let shown = dest.display().to_string();
+                let _ = bg.store.set_project_path(&bg_key, &shown).await;
+
+                let req = ScanRequest {
+                    project: bg_key,
+                    path: dest,
+                    engines: engine_ids,
+                };
+                let cfg = bg.cfg.read().await.clone();
+                if let Err(e) = scan::run(&bg.store, &cfg, req, &bg_id).await {
+                    let _ = bg.store.append_log(&bg_id, &format!("scan failed: {e:#}")).await;
+                    let _ = bg
+                        .store
+                        .set_status(&bg_id, ScanStatus::Error, Some(&format!("{e:#}")))
+                        .await;
+                }
+            });
+
+            Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({ "key": key, "project": project, "scan_id": scan_id, "cloning": true })),
+            )
+                .into_response())
+        }
+    }
+}
+
+enum CodebaseSource {
+    Local(PathBuf),
+    Clone(String),
+}
+
+async fn start_scan_for(st: &AppState, key: &str, path: PathBuf) -> anyhow::Result<String> {
+    let cfg = st.cfg.read().await.clone();
+    let engine_ids: Vec<EngineId> = cfg.engines.iter().filter_map(|e| EngineId::parse(e)).collect();
+    let req = ScanRequest {
+        project: key.to_string(),
+        path,
+        engines: engine_ids,
+    };
+    let record = scan::new_scan(&req);
+    let id = record.id.clone();
+    st.store.create_scan(&record).await?;
+    spawn_scan(st.clone(), req, id.clone());
+    Ok(id)
+}
+
+// --------------------------------------------------------------- images ---
+
+/// Which analyzer images are already on this machine. A first scan otherwise
+/// pulls about a gigabyte with no explanation for the wait.
+async fn list_images(State(st): State<AppState>) -> impl IntoResponse {
+    let cfg = st.cfg.read().await.clone();
+    let mut out = vec![];
+    for (engine, image) in images_of(&cfg) {
+        out.push(json!({
+            "engine": engine,
+            "image": image.clone(),
+            "present": crate::docker::image_present(&image).await,
+        }));
+    }
+    Json(json!({ "images": out }))
+}
+
+async fn pull_images(State(st): State<AppState>) -> ApiResult<impl IntoResponse> {
+    let cfg = st.cfg.read().await.clone();
+    crate::docker::daemon_ready().await?;
+
+    let mut pulled = vec![];
+    let mut failed = vec![];
+    for (engine, image) in images_of(&cfg) {
+        match crate::docker::pull(&image).await {
+            Ok(()) => pulled.push(json!({ "engine": engine, "image": image })),
+            Err(e) => failed.push(json!({ "engine": engine, "image": image, "error": format!("{e}") })),
+        }
+    }
+    Ok(Json(json!({ "pulled": pulled, "failed": failed })))
+}
+
+fn images_of(cfg: &Config) -> Vec<(&'static str, String)> {
+    vec![
+        ("sonar", cfg.images.sonar_scanner.clone()),
+        ("semgrep", cfg.images.semgrep.clone()),
+        ("gitleaks", cfg.images.gitleaks.clone()),
+        ("trivy", cfg.images.trivy.clone()),
+    ]
+}
+
 #[derive(Deserialize)]
 struct ListQuery {
     #[serde(default = "default_limit")]
@@ -218,29 +629,28 @@ async fn create_scan(
     let id = record.id.clone();
     st.store.create_scan(&record).await?;
 
-    // Run in the background so the dashboard gets an id immediately and can
-    // start streaming logs.
-    let bg = st.clone();
-    let bg_id = id.clone();
+    spawn_scan(st, req, id.clone());
+
+    Ok((StatusCode::ACCEPTED, Json(Created { id })))
+}
+
+/// Runs a scan in the background so the dashboard gets an id immediately and can
+/// start streaming logs.
+fn spawn_scan(st: AppState, req: ScanRequest, id: String) {
     tokio::spawn(async move {
-        let _permit = match bg.slots.clone().acquire_owned().await {
+        let _permit = match st.slots.clone().acquire_owned().await {
             Ok(p) => p,
             Err(_) => return,
         };
-        let cfg = bg.cfg.read().await.clone();
-        if let Err(e) = scan::run(&bg.store, &cfg, req, &bg_id).await {
-            let _ = bg
+        let cfg = st.cfg.read().await.clone();
+        if let Err(e) = scan::run(&st.store, &cfg, req, &id).await {
+            let _ = st.store.append_log(&id, &format!("scan failed: {e:#}")).await;
+            let _ = st
                 .store
-                .append_log(&bg_id, &format!("scan failed: {e:#}"))
-                .await;
-            let _ = bg
-                .store
-                .set_status(&bg_id, ScanStatus::Error, Some(&format!("{e:#}")))
+                .set_status(&id, ScanStatus::Error, Some(&format!("{e:#}")))
                 .await;
         }
     });
-
-    Ok((StatusCode::ACCEPTED, Json(Created { id })))
 }
 
 async fn get_scan(State(st): State<AppState>, AxPath(id): AxPath<String>) -> ApiResult<Response> {

@@ -11,6 +11,7 @@ mod scan;
 mod server;
 mod sonar;
 mod store;
+mod vcs;
 mod suppress;
 
 use anyhow::{Context, Result};
@@ -138,6 +139,8 @@ enum Command {
         #[command(subcommand)]
         action: HookAction,
     },
+    /// Download every analyzer image now, so the first scan does not pay for it.
+    Pull,
     /// Check that everything OpenSAST depends on is working.
     Doctor,
 }
@@ -260,6 +263,7 @@ async fn real_main() -> Result<()> {
             let state = server::AppState {
                 store,
                 cfg: Arc::new(RwLock::new(cfg)),
+                state_dir: dir.clone(),
                 slots: Arc::new(Semaphore::new(scan::MAX_CONCURRENT_SCANS)),
             };
             println!("dashboard: http://{addr}");
@@ -505,6 +509,38 @@ async fn real_main() -> Result<()> {
                     }
                 }
             }
+        }
+
+        Command::Pull => {
+            docker::daemon_ready().await?;
+            let images = [
+                ("sonar", &cfg.images.sonar_scanner),
+                ("semgrep", &cfg.images.semgrep),
+                ("gitleaks", &cfg.images.gitleaks),
+                ("trivy", &cfg.images.trivy),
+            ];
+            println!("downloading {} analyzer image(s)…", images.len());
+            let mut failed = 0;
+            for (engine, image) in images {
+                if docker::image_present(image).await {
+                    println!("  \x1b[32mhave\x1b[0m  {engine:<9} {image}");
+                    continue;
+                }
+                print!("  pull  {engine:<9} {image} … ");
+                use std::io::Write;
+                let _ = std::io::stdout().flush();
+                match docker::pull(image).await {
+                    Ok(()) => println!("\x1b[32mok\x1b[0m"),
+                    Err(e) => {
+                        println!("\x1b[31mfailed\x1b[0m\n        {e}");
+                        failed += 1;
+                    }
+                }
+            }
+            if failed > 0 {
+                anyhow::bail!("{failed} image(s) could not be downloaded");
+            }
+            println!("\nall analyzer images are present");
         }
 
         Command::Doctor => {
