@@ -1,6 +1,7 @@
 //! OpenSAST — automated SAST on top of SonarQube Community Edition.
 
 mod config;
+mod coverage;
 mod detect;
 mod docker;
 mod engines;
@@ -121,6 +122,8 @@ enum Command {
     },
     /// Show what each engine contributes.
     Engines,
+    /// Show what OpenSAST can say about each language, and where it is thinner.
+    Languages,
     /// Check staged files for secrets before they enter history.
     ///
     /// Reads staged content rather than the working tree, so it checks exactly
@@ -598,6 +601,47 @@ async fn real_main() -> Result<()> {
             println!("\nall analyzer images are present");
         }
 
+        Command::Languages => {
+            println!(
+                "Every analyzer runs in a container, so none of these need a toolchain\n\
+                 installed on this machine. Secrets (gitleaks) and dependency CVEs\n\
+                 (Trivy) are language-independent and apply to everything.\n"
+            );
+            println!("  {:<12} {:<9} {:<9}", "LANGUAGE", "SONARQUBE", "SEMGREP");
+            let mut notes: Vec<(&str, &str)> = vec![];
+            for c in coverage::table() {
+                let mark = |d: coverage::Depth| match d {
+                    coverage::Depth::Full => "\x1b[32mfull\x1b[0m   ",
+                    coverage::Depth::Partial => "\x1b[33mpartial\x1b[0m",
+                    coverage::Depth::None => "\x1b[2mnone\x1b[0m   ",
+                };
+                println!(
+                    "  {:<12} {:<9} {:<9}{}",
+                    c.language,
+                    mark(c.sonar),
+                    mark(c.semgrep),
+                    if c.caveat.is_some() { "  *" } else { "" }
+                );
+                if let Some(n) = c.caveat {
+                    notes.push((c.language, n));
+                }
+            }
+            if !notes.is_empty() {
+                println!("\n  * why these are not full coverage:");
+                let mut seen: Vec<&str> = vec![];
+                for (lang, note) in notes {
+                    if seen.contains(&note) {
+                        continue;
+                    }
+                    seen.push(note);
+                    println!("\n    {lang}");
+                    for line in textwrap(note, 72) {
+                        println!("      {line}");
+                    }
+                }
+            }
+        }
+
         Command::Doctor => {
             let mut problems = 0;
 
@@ -764,6 +808,25 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
     }
 }
 
+/// Wraps a note to a readable width for the terminal.
+fn textwrap(s: &str, width: usize) -> Vec<String> {
+    let mut out = vec![];
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        if !line.is_empty() && line.len() + 1 + word.len() > width {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
 fn truncate(s: &str, n: usize) -> String {
     let s = s.replace('\n', " ");
     if s.chars().count() <= n {
@@ -800,6 +863,16 @@ mod tests {
         let cfg = Config::default();
         let err = resolve_engines(Some(&["nope".into()]), &cfg).unwrap_err();
         assert!(err.to_string().contains("unknown engine"));
+    }
+
+    #[test]
+    fn textwrap_keeps_lines_within_width() {
+        let lines = textwrap("the quick brown fox jumps over the lazy dog again", 16);
+        assert!(lines.iter().all(|l| l.len() <= 16), "{lines:?}");
+        assert_eq!(
+            lines.join(" "),
+            "the quick brown fox jumps over the lazy dog again"
+        );
     }
 
     #[test]

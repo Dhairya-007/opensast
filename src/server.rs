@@ -74,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/projects/:key/trend", get(project_trend))
         .route("/api/codebases", post(add_codebase))
         .route("/api/images", get(list_images).post(pull_images))
+        .route("/api/languages", get(list_languages))
         .route("/api/scans", get(list_scans).post(create_scan))
         .route("/api/scans/:id", get(get_scan).delete(delete_scan))
         .route("/api/scans/:id/findings", get(get_findings))
@@ -571,6 +572,29 @@ async fn pull_images(State(st): State<AppState>) -> ApiResult<impl IntoResponse>
         }
     }
     Ok(Json(json!({ "pulled": pulled, "failed": failed })))
+}
+
+/// What OpenSAST can say about each language, so the dashboard can warn before
+/// someone reads a thin result as a clean one.
+async fn list_languages() -> impl IntoResponse {
+    let rows: Vec<_> = crate::coverage::table()
+        .into_iter()
+        .map(|c| {
+            json!({
+                "language": c.language,
+                "sonar": c.sonar.as_str(),
+                "semgrep": c.semgrep.as_str(),
+                "caveat": c.caveat,
+            })
+        })
+        .collect();
+    Json(json!({
+        "languages": rows,
+        "always": crate::coverage::always_covered()
+            .iter()
+            .map(|e| e.as_str())
+            .collect::<Vec<_>>(),
+    }))
 }
 
 fn images_of(cfg: &Config) -> Vec<(&'static str, String)> {

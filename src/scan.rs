@@ -84,6 +84,12 @@ pub async fn run(
     ))
     .await;
 
+    // Say up front where this scan will be shallower than it looks. Reading
+    // "0 findings" as "clean" is the failure this prevents.
+    for line in crate::coverage::caveats_for(&langs) {
+        log(&format!("note — {line}")).await;
+    }
+
     // Per-scan scratch space for scanner reports and caches.
     let out_dir = std::env::temp_dir().join(format!("opensast-{scan_id}"));
     std::fs::create_dir_all(&out_dir)?;
