@@ -1,0 +1,24 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # One pull request for routine patches keeps the noise down.
+      patch-updates:
+        update-types: [patch]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+
+  # Scanner images are pinned in src/config.rs, not in a manifest Dependabot can
+  # read, so they are tracked in the Dockerfile only. Check src/config.rs by hand
+  # when a scanner releases a version with new rules.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly
