@@ -292,6 +292,7 @@ mod tests {
             reference: Some("https://example.test/r".into()),
             suppressed: false,
             category: crate::model::Category::Secret,
+            deep_link: None,
         };
         f.compute_fingerprint();
         let scan = Scan {

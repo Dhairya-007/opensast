@@ -11,8 +11,8 @@ mod scan;
 mod server;
 mod sonar;
 mod store;
-mod vcs;
 mod suppress;
+mod vcs;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -138,6 +138,12 @@ enum Command {
     Hook {
         #[command(subcommand)]
         action: HookAction,
+    },
+    /// Do everything a fresh machine needs: download the analyzers, start
+    /// SonarQube and provision it. Run this once, then scan.
+    Setup {
+        #[arg(long, default_value_t = 600)]
+        timeout: u64,
     },
     /// Download every analyzer image now, so the first scan does not pay for it.
     Pull,
@@ -509,6 +515,53 @@ async fn real_main() -> Result<()> {
                     }
                 }
             }
+        }
+
+        Command::Setup { timeout } => {
+            println!("1/3  checking Docker");
+            docker::daemon_ready().await?;
+            println!("     daemon reachable");
+
+            println!("\n2/3  downloading analyzer images (about 1.5 GB on a fresh machine)");
+            for (engine, image) in [
+                ("sonar", &cfg.images.sonar_scanner),
+                ("semgrep", &cfg.images.semgrep),
+                ("gitleaks", &cfg.images.gitleaks),
+                ("trivy", &cfg.images.trivy),
+            ] {
+                if docker::image_present(image).await {
+                    println!("     have  {engine}");
+                    continue;
+                }
+                println!("     pull  {engine}  {image}");
+                docker::pull(image).await?;
+            }
+
+            println!("\n3/3  starting SonarQube Community Edition");
+            let compose_path = dir.join("sonarqube-compose.yml");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&compose_path, COMPOSE)?;
+            let out = docker::compose(&compose_path, &["-p", "opensast", "up", "-d"]).await?;
+            if !out.ok() {
+                anyhow::bail!("`docker compose up` failed:\n{}", out.stderr.trim());
+            }
+            Sonar::new(&cfg)
+                .wait_until_up(Duration::from_secs(timeout), |m| println!("     {m}"))
+                .await?;
+            let mut sonar = Sonar::new(&cfg);
+            sonar
+                .provision(&mut cfg, &dir, |m| println!("     {m}"))
+                .await?;
+            cfg.save(&dir)?;
+
+            println!("\nReady.");
+            println!(
+                "  SonarQube  {}  (admin / {})",
+                cfg.sonar_url,
+                cfg.sonar_password.as_deref().unwrap_or("unchanged")
+            );
+            println!("  Dashboard  run `opensast serve`, then open http://127.0.0.1:7878");
+            println!("  Scan       opensast scan /path/to/repo");
         }
 
         Command::Pull => {

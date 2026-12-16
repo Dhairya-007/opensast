@@ -265,7 +265,10 @@ impl Sonar {
             bail!("that token was rejected by SonarQube");
         }
         if !res.status().is_success() {
-            bail!("SonarQube returned HTTP {} for /api/users/current", res.status());
+            bail!(
+                "SonarQube returned HTTP {} for /api/users/current",
+                res.status()
+            );
         }
         let v: Value = res.json().await?;
         if !v["isLoggedIn"].as_bool().unwrap_or(false) {
@@ -354,8 +357,17 @@ impl Sonar {
     /// SonarQube's own numbers for a project. Best-effort: a project that has
     /// never been analyzed has none, which is not an error.
     pub async fn measures(&self, key: &str) -> BTreeMap<String, String> {
-        const METRICS: &str =
-            "ncloc,vulnerabilities,bugs,security_hotspots,code_smells,coverage,duplicated_lines_density";
+        // Both the legacy metrics and the software-quality ones SonarQube now
+        // prefers: which are populated varies by server version, and a metric
+        // the server does not know is simply absent from the response.
+        const METRICS: &str = "ncloc,lines,files,functions,complexity,cognitive_complexity,\
+             comment_lines_density,coverage,duplicated_lines_density,duplicated_blocks,\
+             violations,bugs,vulnerabilities,code_smells,security_hotspots,sqale_index,\
+             sqale_rating,reliability_rating,security_rating,security_review_rating,\
+             software_quality_security_issues,software_quality_reliability_issues,\
+             software_quality_maintainability_issues,software_quality_security_rating,\
+             software_quality_reliability_rating,software_quality_maintainability_rating,\
+             alert_status";
         let mut out = BTreeMap::new();
         let Ok(res) = self
             .get(&format!(
@@ -375,6 +387,11 @@ impl Sonar {
             }
         }
         out
+    }
+
+    /// Where this project lives in the SonarQube web UI.
+    pub fn dashboard_url(&self, key: &str) -> String {
+        format!("{}/dashboard?id={}", self.base, urlencode(key))
     }
 
     /// The project's SonarQube quality gate: OK, ERROR, or None when it has
@@ -536,7 +553,7 @@ impl Sonar {
                 _ => break,
             };
             for i in issues {
-                out.push(issue_to_finding(i, project_key));
+                out.push(issue_to_finding(i, project_key, &self.base));
             }
 
             let total = v["paging"]["total"].as_u64().unwrap_or(0);
@@ -595,8 +612,18 @@ impl Sonar {
                 snippet: None,
                 reference: None,
                 suppressed: false,
-                category: Category::Code,
+                category: Category::Secret,
+                deep_link: h["key"].as_str().map(|hk| {
+                    format!(
+                        "{}/security_hotspots?id={}&hotspots={}",
+                        self.base,
+                        urlencode(project_key),
+                        urlencode(hk)
+                    )
+                }),
             };
+            // A hotspot is security-sensitive code to review, not a credential.
+            f.category = Category::Code;
             f.compute_fingerprint();
             out.push(f);
         }
@@ -604,7 +631,7 @@ impl Sonar {
     }
 }
 
-fn issue_to_finding(i: &Value, project_key: &str) -> Finding {
+fn issue_to_finding(i: &Value, project_key: &str, base: &str) -> Finding {
     let text_range = &i["textRange"];
     let mut f = Finding {
         fingerprint: String::new(),
@@ -630,12 +657,42 @@ fn issue_to_finding(i: &Value, project_key: &str) -> Finding {
         reference: None,
         suppressed: false,
         category: categorize(i["rule"].as_str().unwrap_or_default()),
+        deep_link: None,
     };
     if let Some(effort) = i["effort"].as_str() {
         f.remediation = Some(format!("SonarQube estimates about {effort} to fix."));
     }
+    // Open the issue in SonarQube itself rather than making someone search.
+    if let Some(issue_key) = i["key"].as_str() {
+        f.deep_link = Some(format!(
+            "{base}/project/issues?id={}&open={}",
+            urlencode(project_key),
+            urlencode(issue_key)
+        ));
+    }
+    if !f.rule_id.is_empty() {
+        f.reference = Some(format!(
+            "{base}/coding_rules?open={}",
+            urlencode(&f.rule_id)
+        ));
+    }
     f.compute_fingerprint();
     f
+}
+
+/// Percent-encodes the characters that actually appear in SonarQube keys and
+/// rule ids. Keys allow `:` and `/`, both of which break a query string.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 /// Newer SonarQube reports per-quality impacts alongside the legacy severity.
@@ -743,16 +800,30 @@ mod tests {
     #[test]
     fn converts_issue_with_text_range() {
         let i: Value = serde_json::from_str(
-            r#"{"rule":"javasecurity:S3649","message":"SQL injection",
+            r#"{"key":"AY1","rule":"javasecurity:S3649","message":"SQL injection",
                 "severity":"BLOCKER","component":"demo:src/Db.java",
                 "textRange":{"startLine":17,"endLine":19},"effort":"30min"}"#,
         )
         .unwrap();
-        let f = issue_to_finding(&i, "demo");
+        let f = issue_to_finding(&i, "demo", "http://sonar.test");
         assert_eq!(f.file, "src/Db.java");
         assert_eq!(f.line, 17);
         assert_eq!(f.end_line, Some(19));
         assert_eq!(f.severity, Severity::Critical);
         assert!(!f.fingerprint.is_empty());
+        // The reviewer should be able to open it in SonarQube directly.
+        assert_eq!(
+            f.deep_link.as_deref(),
+            Some("http://sonar.test/project/issues?id=demo&open=AY1")
+        );
+    }
+
+    #[test]
+    fn urlencodes_the_separators_in_sonar_keys() {
+        // Rule keys contain `:` and project keys can contain anything, both of
+        // which would otherwise break the query string.
+        assert_eq!(urlencode("javasecurity:S3649"), "javasecurity%3AS3649");
+        assert_eq!(urlencode("my-project_1.0"), "my-project_1.0");
+        assert_eq!(urlencode("a/b c"), "a%2Fb%20c");
     }
 }

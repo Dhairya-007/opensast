@@ -109,15 +109,27 @@ pub async fn clone_or_update(url: &str, root: &Path, log: impl Fn(&str)) -> Resu
         // Match the remote's default branch rather than merging, so a scan always
         // reflects what is actually published.
         let (_, head) = git(
-            &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
             Some(&dest),
         )
         .await?;
         let target = head.trim();
-        let branch = if target.is_empty() { "origin/HEAD" } else { target };
+        let branch = if target.is_empty() {
+            "origin/HEAD"
+        } else {
+            target
+        };
         let (ok, err) = git(&["reset", "--hard", branch, "--quiet"], Some(&dest)).await?;
         if !ok {
-            log(&format!("could not fast-forward ({}); scanning the existing checkout", summarize(&err)));
+            log(&format!(
+                "could not fast-forward ({}); scanning the existing checkout",
+                summarize(&err)
+            ));
         }
         return Ok(dest);
     }

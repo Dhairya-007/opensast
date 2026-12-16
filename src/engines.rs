@@ -155,6 +155,7 @@ fn base(engine: EngineId, severity: Severity, file: String, line: u32) -> Findin
         reference: None,
         suppressed: false,
         category: Category::Code,
+        deep_link: None,
     }
 }
 

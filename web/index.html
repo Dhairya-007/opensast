@@ -4,107 +4,176 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>OpenSAST</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="/styles.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13'>&#128737;</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='3' fill='%2318223a'/><rect x='4' y='3' width='2' height='10' fill='%23e04b5a'/><rect x='7.5' y='5' width='2' height='8' fill='%23d97a1a'/><rect x='11' y='8' width='2' height='5' fill='%238a94a6'/></svg>">
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span class="logo" aria-hidden="true">&#9683;</span>
-    <div>
-      <h1>OpenSAST</h1>
-      <p>SonarQube Community Edition, Semgrep, gitleaks and Trivy in one place</p>
-    </div>
+
+<header class="topbar">
+  <div class="wordmark">
+    <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+    <span class="name">OpenSAST</span>
   </div>
-  <div class="stack" id="stack" aria-live="polite">
-    <span class="dot unknown" id="stack-dot"></span>
-    <span id="stack-text">checking…</span>
+
+  <div class="topbar-right">
+    <button type="button" class="link-btn" id="btn-images" title="Download the analyzer images now">
+      <span id="images-state">Analyzers</span>
+    </button>
+    <div class="conn" id="conn">
+      <span class="conn-dot" id="conn-dot"></span>
+      <span id="conn-text">Checking SonarQube</span>
+    </div>
+    <button type="button" class="btn-ghost" id="btn-auth" hidden>Sign in</button>
   </div>
 </header>
 
-<main>
-  <section class="panel" id="new-scan">
-    <h2>Scan a repository</h2>
-    <form id="scan-form">
-      <div class="field">
-        <label for="path">Path on this machine</label>
-        <input id="path" name="path" type="text" placeholder="~/code/my-service" required
-               autocomplete="off" spellcheck="false">
-        <small>A directory OpenSAST can read. It is mounted read-only.</small>
+<div class="shell">
+
+  <aside class="sidebar">
+    <div class="side-actions">
+      <button type="button" class="btn" id="btn-add">Add codebase</button>
+    </div>
+
+    <form class="add-form" id="add-form" hidden>
+      <div class="seg" role="group" aria-label="Source type">
+        <button type="button" class="seg-btn is-on" data-mode="url">Git URL</button>
+        <button type="button" class="seg-btn" data-mode="path">Local folder</button>
       </div>
-      <div class="field">
-        <label for="project">Project name <span class="opt">optional</span></label>
-        <input id="project" name="project" type="text" placeholder="taken from the folder name"
+
+      <label class="fld" id="fld-url">
+        <span>Repository URL</span>
+        <input type="text" id="in-url" placeholder="https://github.com/org/service"
                autocomplete="off" spellcheck="false">
+        <small>Cloned with full history, so secrets removed in a later commit are still found.</small>
+      </label>
+
+      <label class="fld" id="fld-path" hidden>
+        <span>Folder on this machine</span>
+        <input type="text" id="in-path" placeholder="~/code/service"
+               autocomplete="off" spellcheck="false">
+        <small>Mounted read-only. Nothing is written to it.</small>
+      </label>
+
+      <label class="fld">
+        <span>Project name <em>optional</em></span>
+        <input type="text" id="in-project" placeholder="taken from the repository name"
+               autocomplete="off" spellcheck="false">
+      </label>
+
+      <div class="row-btns">
+        <button type="submit" class="btn" id="btn-add-go">Add and scan</button>
+        <button type="button" class="btn-ghost" id="btn-add-cancel">Cancel</button>
       </div>
-      <fieldset class="engines">
-        <legend>Engines</legend>
-        <div id="engine-list" class="engine-list"></div>
-      </fieldset>
-      <button type="submit" id="scan-btn">Start scan</button>
-      <p class="error" id="scan-error" hidden></p>
+      <p class="err" id="add-err" hidden></p>
     </form>
-  </section>
 
-  <section class="panel" id="history">
-    <h2>Scans</h2>
-    <ul id="scan-list" class="scan-list"><li class="empty">No scans yet.</li></ul>
-  </section>
+    <nav class="side-group" aria-labelledby="h-projects">
+      <h2 id="h-projects">SonarQube projects</h2>
+      <ul class="plist" id="plist">
+        <li class="side-empty" id="plist-empty">Sign in to list projects.</li>
+      </ul>
+    </nav>
 
-  <section class="panel wide" id="results" hidden>
-    <div class="results-head">
-      <div>
-        <h2 id="result-title">Results</h2>
-        <p class="sub" id="result-sub"></p>
+    <nav class="side-group" aria-labelledby="h-scans">
+      <h2 id="h-scans">Recent scans</h2>
+      <ul class="plist" id="slist">
+        <li class="side-empty">No scans yet.</li>
+      </ul>
+    </nav>
+  </aside>
+
+  <main class="main" id="main">
+
+    <section class="pane" id="pane-welcome">
+      <div class="welcome">
+        <h1>Nothing scanned yet</h1>
+        <p>
+          OpenSAST runs SonarQube Community Edition alongside Semgrep, gitleaks and Trivy,
+          then merges what they find into one list.
+        </p>
+        <ol class="steps">
+          <li><strong>Add a codebase</strong> by git URL or local folder.</li>
+          <li><strong>Sign in to SonarQube</strong> with a user token to pull in projects it already knows about.</li>
+          <li><strong>Rescan</strong> any project from here once its source folder is set.</li>
+        </ol>
       </div>
-      <div class="actions">
-        <a id="dl-html" class="btn ghost" target="_blank" rel="noopener">HTML report</a>
-        <a id="dl-sarif" class="btn ghost" download>SARIF</a>
+    </section>
+
+    <section class="pane" id="pane-result" hidden>
+      <div class="result-head">
+        <div class="rh-left">
+          <h1 id="r-title">Project</h1>
+          <p class="r-sub" id="r-sub"></p>
+        </div>
+        <div class="rh-right">
+          <button type="button" class="btn" id="btn-rescan">Rescan</button>
+          <a class="btn-ghost" id="dl-html" target="_blank" rel="noopener">Report</a>
+          <a class="btn-ghost" id="dl-sarif" download>SARIF</a>
+        </div>
       </div>
+
+      <div class="verdict" id="verdict" hidden>
+        <div class="v-main">
+          <span class="v-num" id="v-num">0</span>
+          <span class="v-label" id="v-label">critical</span>
+        </div>
+        <div class="v-bar" id="v-bar" aria-hidden="true"></div>
+        <dl class="v-rest" id="v-rest"></dl>
+      </div>
+
+      <section class="sonar-panel" id="sonar-panel" hidden>
+        <div class="sp-head">
+          <h2>SonarQube</h2>
+          <a class="sp-link" id="sp-link" target="_blank" rel="noopener">Open in SonarQube</a>
+        </div>
+        <div class="metrics" id="metrics"></div>
+        <p class="sp-foot" id="sp-foot"></p>
+      </section>
+
+      <section class="logbox" id="logbox" hidden>
+        <h2 id="log-title"><span class="spin" aria-hidden="true"></span> Running</h2>
+        <pre id="log" aria-live="polite"></pre>
+      </section>
+
+      <div class="toolbar" id="toolbar" hidden>
+        <input type="search" id="q" placeholder="Filter by rule, file or message" autocomplete="off">
+        <div class="chips" id="chips" role="group" aria-label="Category"></div>
+        <label class="chk"><input type="checkbox" id="f-new"> New only</label>
+        <label class="chk"><input type="checkbox" id="f-acc"> Accepted</label>
+      </div>
+
+      <div id="findings"></div>
+    </section>
+
+  </main>
+</div>
+
+<dialog id="auth-dlg">
+  <form method="dialog" class="dlg-body" id="auth-form">
+    <h2>Connect to SonarQube</h2>
+    <p class="dlg-note">
+      Generate a token in SonarQube under <em>My Account → Security</em>. OpenSAST stores it
+      locally, in a file only your user can read, and never sends it anywhere else.
+    </p>
+    <label class="fld">
+      <span>Server URL</span>
+      <input type="text" id="in-sonar-url" autocomplete="off" spellcheck="false">
+    </label>
+    <label class="fld">
+      <span>User token</span>
+      <input type="password" id="in-token" placeholder="squ_…" autocomplete="off" spellcheck="false">
+    </label>
+    <p class="err" id="auth-err" hidden></p>
+    <div class="row-btns">
+      <button type="button" class="btn" id="btn-auth-go">Connect</button>
+      <button type="button" class="btn-ghost" id="btn-auth-cancel">Cancel</button>
+      <button type="button" class="btn-danger" id="btn-signout" hidden>Sign out</button>
     </div>
-
-    <div class="stats" id="stats"></div>
-
-    <div class="log" id="log-wrap" hidden>
-      <div class="log-head"><span class="spinner" aria-hidden="true"></span> Running</div>
-      <pre id="log"></pre>
-    </div>
-
-    <div class="filters">
-      <input type="search" id="q" placeholder="Filter by rule, title or file" autocomplete="off">
-      <select id="f-sev" aria-label="Severity">
-        <option value="all">All severities</option>
-        <option value="critical">Critical</option>
-        <option value="high">High</option>
-        <option value="medium">Medium</option>
-        <option value="low">Low</option>
-        <option value="info">Info</option>
-      </select>
-      <select id="f-category" aria-label="Category">
-        <option value="all">All kinds</option>
-        <option value="secret">Secrets</option>
-        <option value="dependency">Dependencies</option>
-        <option value="misconfig">Misconfiguration</option>
-        <option value="code">Code</option>
-      </select>
-      <select id="f-engine" aria-label="Engine">
-        <option value="all">All engines</option>
-        <option value="sonar">SonarQube</option>
-        <option value="semgrep">Semgrep</option>
-        <option value="gitleaks">gitleaks</option>
-        <option value="trivy">Trivy</option>
-      </select>
-      <label class="checkline"><input type="checkbox" id="f-new"> New only</label>
-      <label class="checkline"><input type="checkbox" id="f-suppressed"> Accepted</label>
-    </div>
-
-    <div id="findings"></div>
-  </section>
-</main>
-
-<footer>
-  <p>Findings are mounted read-only and stored locally. Nothing is sent anywhere.</p>
-</footer>
+  </form>
+</dialog>
 
 <script src="/app.js"></script>
 </body>

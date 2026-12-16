@@ -217,7 +217,9 @@ async fn sign_in(
         cfg.save(&st.state_dir)?;
     }
 
-    Ok(Json(json!({ "signed_in": true, "user": user, "sonar_url": url })))
+    Ok(Json(
+        json!({ "signed_in": true, "user": user, "sonar_url": url }),
+    ))
 }
 
 async fn sign_out(State(st): State<AppState>) -> ApiResult<impl IntoResponse> {
@@ -254,6 +256,7 @@ async fn list_projects(State(st): State<AppState>) -> ApiResult<Response> {
         out.push(json!({
             "key": p.key,
             "name": p.name,
+            "dashboard_url": sonar.dashboard_url(&p.key),
             "last_analysis": p.last_analysis,
             "visibility": p.visibility,
             "sonar_gate": gate,
@@ -265,7 +268,7 @@ async fn list_projects(State(st): State<AppState>) -> ApiResult<Response> {
             "last_opensast_scan": last,
         }));
     }
-    Ok(Json(json!({ "projects": out })).into_response())
+    Ok(Json(json!({ "projects": out, "sonar_url": cfg.sonar_url })).into_response())
 }
 
 #[derive(Deserialize)]
@@ -329,7 +332,10 @@ async fn scan_project(
     let requested = body
         .and_then(|b| b.0.engines)
         .unwrap_or_else(|| cfg.engines.clone());
-    let engine_ids: Vec<EngineId> = requested.iter().filter_map(|e| EngineId::parse(e)).collect();
+    let engine_ids: Vec<EngineId> = requested
+        .iter()
+        .filter_map(|e| EngineId::parse(e))
+        .collect();
     if engine_ids.is_empty() {
         return Err(anyhow::anyhow!("no valid engines selected").into());
     }
@@ -426,8 +432,11 @@ async fn add_codebase(
             // the clone in the same log stream as the analysis.
             let repos = st.state_dir.join("repos");
             let cfg = st.cfg.read().await.clone();
-            let engine_ids: Vec<EngineId> =
-                cfg.engines.iter().filter_map(|e| EngineId::parse(e)).collect();
+            let engine_ids: Vec<EngineId> = cfg
+                .engines
+                .iter()
+                .filter_map(|e| EngineId::parse(e))
+                .collect();
 
             let placeholder = ScanRequest {
                 project: key.clone(),
@@ -482,7 +491,10 @@ async fn add_codebase(
                 };
                 let cfg = bg.cfg.read().await.clone();
                 if let Err(e) = scan::run(&bg.store, &cfg, req, &bg_id).await {
-                    let _ = bg.store.append_log(&bg_id, &format!("scan failed: {e:#}")).await;
+                    let _ = bg
+                        .store
+                        .append_log(&bg_id, &format!("scan failed: {e:#}"))
+                        .await;
                     let _ = bg
                         .store
                         .set_status(&bg_id, ScanStatus::Error, Some(&format!("{e:#}")))
@@ -492,7 +504,9 @@ async fn add_codebase(
 
             Ok((
                 StatusCode::ACCEPTED,
-                Json(json!({ "key": key, "project": project, "scan_id": scan_id, "cloning": true })),
+                Json(
+                    json!({ "key": key, "project": project, "scan_id": scan_id, "cloning": true }),
+                ),
             )
                 .into_response())
         }
@@ -506,7 +520,11 @@ enum CodebaseSource {
 
 async fn start_scan_for(st: &AppState, key: &str, path: PathBuf) -> anyhow::Result<String> {
     let cfg = st.cfg.read().await.clone();
-    let engine_ids: Vec<EngineId> = cfg.engines.iter().filter_map(|e| EngineId::parse(e)).collect();
+    let engine_ids: Vec<EngineId> = cfg
+        .engines
+        .iter()
+        .filter_map(|e| EngineId::parse(e))
+        .collect();
     let req = ScanRequest {
         project: key.to_string(),
         path,
@@ -545,7 +563,9 @@ async fn pull_images(State(st): State<AppState>) -> ApiResult<impl IntoResponse>
     for (engine, image) in images_of(&cfg) {
         match crate::docker::pull(&image).await {
             Ok(()) => pulled.push(json!({ "engine": engine, "image": image })),
-            Err(e) => failed.push(json!({ "engine": engine, "image": image, "error": format!("{e}") })),
+            Err(e) => {
+                failed.push(json!({ "engine": engine, "image": image, "error": format!("{e}") }))
+            }
         }
     }
     Ok(Json(json!({ "pulled": pulled, "failed": failed })))
@@ -644,7 +664,10 @@ fn spawn_scan(st: AppState, req: ScanRequest, id: String) {
         };
         let cfg = st.cfg.read().await.clone();
         if let Err(e) = scan::run(&st.store, &cfg, req, &id).await {
-            let _ = st.store.append_log(&id, &format!("scan failed: {e:#}")).await;
+            let _ = st
+                .store
+                .append_log(&id, &format!("scan failed: {e:#}"))
+                .await;
             let _ = st
                 .store
                 .set_status(&id, ScanStatus::Error, Some(&format!("{e:#}")))

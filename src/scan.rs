@@ -528,6 +528,7 @@ mod tests {
             reference: None,
             suppressed: false,
             category: Category::Code,
+            deep_link: None,
         }
     }
 

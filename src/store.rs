@@ -109,8 +109,8 @@ impl Store {
                 "INSERT OR REPLACE INTO findings
                  (scan_id, fingerprint, engine, also, rule_id, title, description, severity,
                   file, line, end_line, cwe, owasp, remediation, snippet, reference, suppressed,
-                  category)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+                  category, deep_link)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
             )?;
             for f in findings {
                 stmt.execute(params![
@@ -136,6 +136,7 @@ impl Store {
                     f.reference,
                     f.suppressed,
                     f.category.as_str(),
+                    f.deep_link,
                 ])?;
             }
         }
@@ -148,7 +149,7 @@ impl Store {
         let mut stmt = c.prepare(
             "SELECT fingerprint, engine, also, rule_id, title, description, severity, file,
                     line, end_line, cwe, owasp, remediation, snippet, reference, suppressed,
-                    category
+                    category, deep_link
              FROM findings WHERE scan_id=?1",
         )?;
         let mut out = stmt
@@ -177,6 +178,7 @@ impl Store {
                     reference: r.get(14)?,
                     suppressed: r.get(15)?,
                     category: Category::parse(&r.get::<_, String>(16)?),
+                    deep_link: r.get(17)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -284,7 +286,10 @@ impl Store {
 
     pub async fn forget_project_path(&self, key: &str) -> Result<()> {
         let c = self.conn.lock().await;
-        c.execute("DELETE FROM project_paths WHERE project_key=?1", params![key])?;
+        c.execute(
+            "DELETE FROM project_paths WHERE project_key=?1",
+            params![key],
+        )?;
         Ok(())
     }
 
@@ -337,6 +342,7 @@ fn migrate(c: &Connection) -> Result<()> {
     for (table, column, decl) in [
         ("findings", "suppressed", "INTEGER NOT NULL DEFAULT 0"),
         ("findings", "category", "TEXT NOT NULL DEFAULT 'code'"),
+        ("findings", "deep_link", "TEXT"),
     ] {
         if !has_column(c, table, column)? {
             c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
@@ -431,6 +437,7 @@ CREATE TABLE IF NOT EXISTS findings (
     reference   TEXT,
     suppressed  INTEGER NOT NULL DEFAULT 0,
     category    TEXT NOT NULL DEFAULT 'code',
+    deep_link   TEXT,
     PRIMARY KEY (scan_id, fingerprint)
 );
 CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan_id);

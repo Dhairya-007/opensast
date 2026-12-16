@@ -145,6 +145,10 @@ pub struct Finding {
     pub suppressed: bool,
     #[serde(default)]
     pub category: Category,
+    /// Link straight to this finding in the tool that reported it, so a
+    /// reviewer can open SonarQube's own view of it rather than hunting for it.
+    #[serde(default)]
+    pub deep_link: Option<String>,
 }
 
 impl Finding {
@@ -314,6 +318,7 @@ mod tests {
             reference: None,
             suppressed: false,
             category: Category::Code,
+            deep_link: None,
         };
         f.compute_fingerprint();
         f
