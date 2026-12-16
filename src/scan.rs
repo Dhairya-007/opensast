@@ -318,6 +318,7 @@ pub const ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::Severity;
 
     fn f(engine: EngineId, sev: Severity, fp: &str) -> Finding {
         Finding {
