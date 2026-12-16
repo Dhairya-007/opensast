@@ -57,7 +57,7 @@ one result set, one quality gate.
 ## Install
 
 Needs [Docker](https://docs.docker.com/get-docker/) (running) and, to build from
-source, Rust 1.75+.
+source, Rust 1.89+.
 
 ```bash
 git clone https://github.com/Dhairya-007/opensast

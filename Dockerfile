@@ -17,7 +17,7 @@
 # note that paths you scan must be visible to the *daemon*, not just this
 # container.
 
-FROM rust:1.83-slim-bookworm AS build
+FROM rust:1.89-slim-bookworm AS build
 WORKDIR /src
 
 # Cache dependencies separately from the source.
