@@ -207,7 +207,6 @@ async fn real_main() -> Result<()> {
             let state = server::AppState {
                 store,
                 cfg: Arc::new(RwLock::new(cfg)),
-                state_dir: dir.clone(),
                 slots: Arc::new(Semaphore::new(scan::MAX_CONCURRENT_SCANS)),
             };
             println!("dashboard: http://{addr}");

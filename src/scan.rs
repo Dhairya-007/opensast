@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::detect::{self, Survey};
 use crate::docker;
 use crate::engines;
-use crate::model::{Counts, EngineId, Finding, Scan, ScanStatus, Severity};
+use crate::model::{Counts, EngineId, Finding, Scan, ScanStatus};
 use crate::sonar::Sonar;
 use crate::store::Store;
 
@@ -113,7 +113,20 @@ pub async fn run(
             continue;
         }
         log(&format!("running {}", id.as_str())).await;
-        match engines::run(e.as_ref(), cfg, &source, &out_dir).await {
+        // A pathological file can hang an analyzer indefinitely; bound it so one
+        // engine cannot strand the whole scan.
+        let attempt = tokio::time::timeout(
+            ENGINE_TIMEOUT,
+            engines::run(e.as_ref(), cfg, &source, &out_dir, &survey),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "timed out after {} minutes",
+                ENGINE_TIMEOUT.as_secs() / 60
+            ))
+        });
+        match attempt {
             Ok((found, _)) => {
                 log(&format!("{} reported {} finding(s)", id.as_str(), found.len())).await;
                 all.extend(found);
@@ -298,6 +311,8 @@ pub fn new_scan(req: &ScanRequest) -> Scan {
 /// Used by the server to avoid piling scans onto a machine that cannot keep up.
 pub const MAX_CONCURRENT_SCANS: usize = 2;
 
+/// Ceiling for a single engine. Generous, because a first run also pays for
+/// pulling the image and warming a vulnerability database.
 pub const ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
 
 #[cfg(test)]

@@ -31,7 +31,7 @@ pub trait Engine: Send + Sync {
     fn id(&self) -> EngineId;
     /// One line for the dashboard, explaining why this engine is in the set.
     fn purpose(&self) -> &'static str;
-    fn plan(&self, cfg: &Config) -> Plan;
+    fn plan(&self, cfg: &Config, survey: &Survey) -> Plan;
     fn parse(&self, raw: &str) -> Result<Vec<Finding>>;
     /// Skip engines that cannot say anything about this tree.
     fn applies(&self, _survey: &Survey) -> bool {
@@ -56,8 +56,9 @@ pub async fn run(
     cfg: &Config,
     source: &Path,
     out_dir: &Path,
+    survey: &Survey,
 ) -> Result<(Vec<Finding>, String)> {
-    let plan = e.plan(cfg);
+    let plan = e.plan(cfg, survey);
     docker::pull(&plan.image).await?;
 
     let out = docker::run_scanner(ContainerRun {
@@ -170,7 +171,7 @@ impl Engine for Semgrep {
         "Taint-tracking security rules (injection, SSRF, deserialization) that Community Edition does not ship."
     }
 
-    fn plan(&self, cfg: &Config) -> Plan {
+    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
         let mut args = vec!["semgrep".into(), "scan".into()];
         for r in &cfg.semgrep_rules {
             args.push("--config".into());
@@ -265,24 +266,38 @@ impl Engine for Gitleaks {
         "Hardcoded secrets and credentials, including the full git history when one is present."
     }
 
-    fn plan(&self, cfg: &Config) -> Plan {
+    fn plan(&self, cfg: &Config, survey: &Survey) -> Plan {
+        let mut args = vec![
+            "detect".into(),
+            "--source".into(),
+            "/src".into(),
+            "--report-format".into(),
+            "json".into(),
+            "--report-path".into(),
+            "/out/gitleaks.json".into(),
+            // Never write a live credential into the report or the database.
+            "--redact".into(),
+            // Finding a secret is a result, not a tool failure.
+            "--exit-code".into(),
+            "0".into(),
+        ];
+        let mut env = vec![];
+        if survey.has_git {
+            // With a repository present, scan the history too: deleting a
+            // secret in a later commit does not remove it from the clone.
+            // Git refuses to read a tree owned by another uid, which is always
+            // the case for a bind mount, so mark it safe for this run only.
+            env.push(("GIT_CONFIG_COUNT".to_string(), "1".to_string()));
+            env.push(("GIT_CONFIG_KEY_0".to_string(), "safe.directory".to_string()));
+            env.push(("GIT_CONFIG_VALUE_0".to_string(), "/src".to_string()));
+        } else {
+            args.push("--no-git".into());
+        }
         Plan {
             image: cfg.images.gitleaks.clone(),
-            args: vec![
-                "detect".into(),
-                "--source".into(),
-                "/src".into(),
-                "--no-git".into(),
-                "--report-format".into(),
-                "json".into(),
-                "--report-path".into(),
-                "/out/gitleaks.json".into(),
-                "--redact".into(),
-                "--exit-code".into(),
-                "0".into(),
-            ],
+            args,
             network: None,
-            env: vec![],
+            env,
             report_file: Some("gitleaks.json".into()),
             ok_codes: vec![0, 1],
         }
@@ -337,7 +352,7 @@ impl Engine for Trivy {
         "Known-vulnerable dependencies (CVEs) and insecure infrastructure-as-code."
     }
 
-    fn plan(&self, cfg: &Config) -> Plan {
+    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
         Plan {
             image: cfg.images.trivy.clone(),
             args: vec![
@@ -478,6 +493,39 @@ mod tests {
         assert!(f[0].remediation.as_ref().unwrap().contains("4.17.21"));
         assert_eq!(f[1].file, "Dockerfile");
         assert_eq!(f[1].line, 1);
+    }
+
+    #[test]
+    fn gitleaks_scans_history_only_when_a_repo_is_present() {
+        let cfg = Config::default();
+        let mut survey = Survey::default();
+
+        survey.has_git = false;
+        let plain = Gitleaks.plan(&cfg, &survey);
+        assert!(plain.args.iter().any(|a| a == "--no-git"));
+        assert!(plain.env.is_empty());
+
+        survey.has_git = true;
+        let with_git = Gitleaks.plan(&cfg, &survey);
+        assert!(!with_git.args.iter().any(|a| a == "--no-git"));
+        // Git will not read a bind-mounted tree owned by another uid without this.
+        assert!(with_git
+            .env
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "safe.directory"));
+    }
+
+    #[test]
+    fn scanners_never_run_with_host_network() {
+        let cfg = Config::default();
+        let survey = Survey::default();
+        for plan in [
+            Semgrep.plan(&cfg, &survey),
+            Gitleaks.plan(&cfg, &survey),
+            Trivy.plan(&cfg, &survey),
+        ] {
+            assert_ne!(plan.network.as_deref(), Some("host"));
+        }
     }
 
     #[test]

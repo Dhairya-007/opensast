@@ -9,7 +9,7 @@ use axum::{
     extract::{Path as AxPath, Query, State},
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
     Json, Router,
 };
 use include_dir::{include_dir, Dir};
@@ -24,7 +24,7 @@ use crate::config::Config;
 use crate::engines;
 use crate::model::{EngineId, ScanStatus};
 use crate::report;
-use crate::scan::{self, ScanRequest, MAX_CONCURRENT_SCANS};
+use crate::scan::{self, ScanRequest};
 use crate::sonar::Sonar;
 use crate::store::Store;
 
@@ -34,7 +34,6 @@ static WEB: Dir<'_> = include_dir!("$CARGO_MANIFEST_DIR/web");
 pub struct AppState {
     pub store: Store,
     pub cfg: Arc<RwLock<Config>>,
-    pub state_dir: PathBuf,
     /// Scans are heavy; queue rather than thrash the machine.
     pub slots: Arc<Semaphore>,
 }
