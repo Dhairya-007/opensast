@@ -6,6 +6,27 @@
 // the browser of whoever scanned it.
 
 const $ = (id) => document.getElementById(id);
+
+// Theme. Light is the default: the previous build followed the OS and gave
+// no way to override it.
+const THEME_KEY = 'opensast.theme';
+function applyTheme(choice) {
+  const root = document.documentElement;
+  if (choice === 'auto') root.removeAttribute('data-theme');
+  else root.setAttribute('data-theme', choice);
+  for (const b of document.querySelectorAll('.th-btn')) {
+    b.classList.toggle('is-on', b.dataset.themeSet === choice);
+  }
+  try { localStorage.setItem(THEME_KEY, choice); } catch { /* private mode */ }
+}
+function initTheme() {
+  let choice = 'light';
+  try { choice = localStorage.getItem(THEME_KEY) || 'light'; } catch { /* ignore */ }
+  applyTheme(choice);
+  for (const b of document.querySelectorAll('.th-btn')) {
+    b.addEventListener('click', () => applyTheme(b.dataset.themeSet));
+  }
+}
 const SEVS = ['critical', 'high', 'medium', 'low', 'info'];
 const CATS = [
   ['secret', 'Secrets'],
@@ -422,10 +443,12 @@ async function refreshResult() {
   const id = state.scanId;
   if (!id) return;
 
-  const params = new URLSearchParams({ q: $('q').value.trim() });
   let d;
   try {
-    d = await api(`/api/scans/${encodeURIComponent(id)}/findings?${params}`);
+    // No filter parameters: the full set is fetched once and every filter is
+    // applied in the browser, so typing is instant instead of a round trip per
+    // keystroke.
+    d = await api(`/api/scans/${encodeURIComponent(id)}/findings`);
   } catch (e) {
     $('findings').replaceChildren(nothing('Could not load findings', e.message));
     return;
@@ -634,7 +657,12 @@ function renderChips() {
     const b = el('button', 'chip' + (state.category === key ? ' is-on' : ''),
       n === null ? label : `${label} ${n}`);
     b.type = 'button';
-    b.addEventListener('click', () => { state.category = key; renderChips(); renderFindings(); });
+    b.addEventListener('click', () => {
+      state.category = key;
+      renderChips();
+      $('findings').dataset.sig = '';
+      renderFindings();
+    });
     return b;
   };
   wrap.append(mk('all', 'All', state.findings.length));
@@ -648,20 +676,46 @@ function visibleFindings() {
   if (!$('f-acc').checked) f = f.filter((x) => !x.suppressed);
   if ($('f-new').checked) f = f.filter((x) => x.is_new);
   if (state.category !== 'all') f = f.filter((x) => x.category === state.category);
+  const q = $('q').value.trim().toLowerCase();
+  if (q) {
+    f = f.filter((x) =>
+      x.title.toLowerCase().includes(q) ||
+      x.file.toLowerCase().includes(q) ||
+      x.rule_id.toLowerCase().includes(q));
+  }
   return f;
+}
+
+/** Which findings the viewer has expanded, so a refresh does not close them. */
+const openRows = new Set();
+
+/** Cheap identity for the rendered list: skip the rebuild when nothing moved. */
+function listSignature(list) {
+  return `${state.scanId}|${list.length}|${list.map((f) => f.fingerprint).join(',')}`;
 }
 
 function renderFindings() {
   const wrap = $('findings');
-  wrap.replaceChildren();
   const list = visibleFindings();
+
+  // A poll every 2.5 s used to rebuild this list wholesale, which snapped every
+  // expanded finding shut and threw away the scroll position mid-read.
+  const sig = listSignature(list);
+  if (wrap.dataset.sig === sig && wrap.children.length) return;
+  wrap.dataset.sig = sig;
+
+  const scroll = window.scrollY;
+  wrap.replaceChildren();
 
   if (!list.length) {
     const running = state.scan?.status === 'running' || state.scan?.status === 'queued';
+    const q = $('q').value.trim();
     wrap.append(running
       ? nothing('Scanning', 'Findings appear here as each engine reports.')
       : state.findings.length
-        ? nothing('Nothing matches', 'Clear the filters to see the rest.')
+        ? nothing('Nothing matches',
+            q ? `No finding mentions “${q}”. Clear the box to see all ${state.findings.length}.`
+              : 'Clear the filters to see the rest.')
         : nothing('No findings', 'Every engine finished and reported nothing.'));
     return;
   }
@@ -682,10 +736,18 @@ function renderFindings() {
     for (const f of list) g.append(row(f));
     wrap.append(g);
   }
+
+  if (window.scrollY !== scroll) window.scrollTo({ top: scroll });
 }
 
 function row(f) {
   const d = el('details', `finding sev-${f.severity}${f.suppressed ? ' is-acc' : ''}`);
+  // Restore what the viewer had open before the last refresh.
+  d.open = openRows.has(f.fingerprint);
+  d.addEventListener('toggle', () => {
+    if (d.open) openRows.add(f.fingerprint);
+    else openRows.delete(f.fingerprint);
+  });
   const sum = el('summary');
 
   sum.append(el('span', 'sev', f.severity));
@@ -780,12 +842,16 @@ async function pumpLog(id) {
 let qTimer = null;
 $('q').addEventListener('input', () => {
   clearTimeout(qTimer);
-  qTimer = setTimeout(() => refreshResult(), 220);
+  // Short coalescing window only, and no network: this filters what is already
+  // loaded.
+  qTimer = setTimeout(renderFindings, 60);
 });
-$('f-new').addEventListener('change', renderFindings);
-$('f-acc').addEventListener('change', renderFindings);
+for (const id of ['f-new', 'f-acc']) {
+  $(id).addEventListener('change', () => { $('findings').dataset.sig = ''; renderFindings(); });
+}
 
 (async function boot() {
+  initTheme();
   await Promise.all([refreshAuth(), refreshImages(), refreshScans()]);
   // Open on the most recent scan so the console is never an empty shell.
   if (state.scans.length) await showScan(state.scans[0].id);

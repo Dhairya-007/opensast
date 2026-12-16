@@ -33,7 +33,7 @@
 }
 
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
+  :root:not([data-theme="light"]):not([data-theme="auto-light"]) {
     color-scheme: dark;
     --bg:        #0d1017;
     --surface:   #151a23;
@@ -158,6 +158,20 @@ button, input { font: inherit; color: inherit; }
 }
 .link-btn:hover { color: var(--ink); text-decoration-color: var(--ink-3); }
 
+.theme { display: flex; border: 1px solid var(--line); border-radius: 999px; overflow: hidden; }
+.th-btn {
+  display: grid; place-items: center;
+  width: 28px; height: 24px;
+  background: var(--surface);
+  border: 0; cursor: pointer;
+  color: var(--ink-3);
+  transition: color .12s ease, background .12s ease;
+}
+.th-btn:hover { color: var(--ink); background: var(--surface-2); }
+.th-btn.is-on { background: var(--accent-wash); color: var(--accent); }
+.th-btn svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.th-btn[data-theme-set="dark"] svg { fill: currentColor; stroke: none; }
+
 /* ----------------------------------------------------------------- shell */
 
 .shell {
@@ -207,6 +221,7 @@ button, input { font: inherit; color: inherit; }
   border-radius: 5px;
   cursor: pointer;
 }
+.prow { transition: background .12s ease; }
 .prow:hover { background: var(--surface-2); }
 .prow[aria-current="true"] { background: var(--accent-wash); }
 .prow[aria-current="true"] .prow-name { color: var(--accent); }
@@ -447,6 +462,7 @@ button, input { font: inherit; color: inherit; }
   color: var(--ink-2);
   font-variant-numeric: tabular-nums;
 }
+.chip { transition: background .12s ease, border-color .12s ease, color .12s ease; }
 .chip:hover { border-color: var(--ink-3); color: var(--ink); }
 .chip.is-on {
   background: var(--accent);
@@ -493,7 +509,9 @@ button, input { font: inherit; color: inherit; }
   align-items: baseline;
 }
 .finding > summary::-webkit-details-marker { display: none; }
+.finding > summary { transition: background .12s ease; }
 .finding > summary:hover { background: var(--surface-2); }
+.finding[open] > summary { background: var(--surface-2); }
 
 .sev {
   font-size: 11px;
@@ -582,6 +600,7 @@ button, input { font: inherit; color: inherit; }
   white-space: nowrap;
 }
 .btn { background: var(--accent); color: var(--accent-ink); }
+.btn, .btn-ghost, .btn-danger { transition: filter .12s ease, border-color .12s ease, background .12s ease; }
 .btn:hover { filter: brightness(1.08); }
 .btn[disabled] { opacity: .55; cursor: progress; filter: none; }
 .btn-ghost { background: var(--surface); color: var(--ink); border-color: var(--line); }

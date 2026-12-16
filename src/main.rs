@@ -10,6 +10,7 @@ mod report;
 mod scan;
 mod server;
 mod sonar;
+mod source;
 mod store;
 mod suppress;
 mod vcs;
