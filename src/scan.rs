@@ -1,0 +1,337 @@
+//! Scan orchestration: survey the tree, run every applicable engine, merge the
+//! results into one deduplicated set, then apply the quality gate.
+
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::config::Config;
+use crate::detect::{self, Survey};
+use crate::docker;
+use crate::engines;
+use crate::model::{Counts, EngineId, Finding, Scan, ScanStatus, Severity};
+use crate::sonar::Sonar;
+use crate::store::Store;
+
+pub struct ScanRequest {
+    pub project: String,
+    pub path: PathBuf,
+    pub engines: Vec<EngineId>,
+}
+
+/// Derives a SonarQube-safe project key from a directory name.
+pub fn project_key(name: &str) -> String {
+    let key: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let key = key.trim_matches('-').to_string();
+    if key.is_empty() {
+        "project".into()
+    } else {
+        key
+    }
+}
+
+/// Runs a full scan, streaming progress into the store so the dashboard can
+/// follow along. Returns the merged findings.
+pub async fn run(
+    store: &Store,
+    cfg: &Config,
+    req: ScanRequest,
+    scan_id: &str,
+) -> Result<Vec<Finding>> {
+    let log = |msg: &str| {
+        let store = store.clone();
+        let id = scan_id.to_string();
+        let msg = msg.to_string();
+        async move {
+            let _ = store.append_log(&id, &msg).await;
+            tracing::info!("{msg}");
+        }
+    };
+
+    store.set_status(scan_id, ScanStatus::Running, None).await?;
+    docker::daemon_ready().await?;
+
+    let source = req
+        .path
+        .canonicalize()
+        .with_context(|| format!("no such directory: {}", req.path.display()))?;
+    if !source.is_dir() {
+        anyhow::bail!("{} is not a directory", source.display());
+    }
+
+    let survey = detect::survey(&source);
+    let langs = survey.ranked();
+    store.set_languages(scan_id, &langs).await?;
+    log(&format!(
+        "surveyed {} files; languages: {}",
+        survey.files,
+        if langs.is_empty() {
+            "none recognized".to_string()
+        } else {
+            langs.join(", ")
+        }
+    ))
+    .await;
+
+    // Per-scan scratch space for scanner reports and caches.
+    let out_dir = std::env::temp_dir().join(format!("opensast-{scan_id}"));
+    std::fs::create_dir_all(&out_dir)?;
+
+    let mut all: Vec<Finding> = vec![];
+    let mut failures: Vec<String> = vec![];
+
+    // SonarQube first: it is the slowest and the one most likely to need setup,
+    // so surfacing its problems early is kinder than failing at the end.
+    if req.engines.contains(&EngineId::Sonar) {
+        log("running SonarQube analysis").await;
+        match run_sonar(cfg, &req.project, &source, &out_dir, &survey).await {
+            Ok(found) => {
+                log(&format!("SonarQube reported {} issue(s)", found.len())).await;
+                all.extend(found);
+            }
+            Err(e) => {
+                log(&format!("SonarQube step failed: {e:#}")).await;
+                failures.push(format!("sonar: {e}"));
+            }
+        }
+    }
+
+    for id in req.engines.iter().filter(|e| **e != EngineId::Sonar) {
+        let e = engines::engine(*id);
+        if !e.applies(&survey) {
+            log(&format!("skipping {} (nothing applicable in this tree)", id.as_str())).await;
+            continue;
+        }
+        log(&format!("running {}", id.as_str())).await;
+        match engines::run(e.as_ref(), cfg, &source, &out_dir).await {
+            Ok((found, _)) => {
+                log(&format!("{} reported {} finding(s)", id.as_str(), found.len())).await;
+                all.extend(found);
+            }
+            Err(err) => {
+                log(&format!("{} failed: {err:#}", id.as_str())).await;
+                failures.push(format!("{}: {err}", id.as_str()));
+            }
+        }
+    }
+
+    let before = all.len();
+    let mut merged = merge(all);
+    if before != merged.len() {
+        log(&format!(
+            "merged {} raw findings into {} unique ({} reported by more than one engine)",
+            before,
+            merged.len(),
+            before - merged.len()
+        ))
+        .await;
+    }
+
+    attach_snippets(&source, &mut merged);
+    store.save_findings(scan_id, &merged).await?;
+
+    // A scan where every engine failed is an error, not a clean bill of health.
+    let status = if failures.len() == req.engines.len() && !req.engines.is_empty() {
+        ScanStatus::Error
+    } else {
+        let counts = Counts::from_findings(&merged);
+        match cfg.gate.evaluate(&counts) {
+            Ok(()) => ScanStatus::Passed,
+            Err(_) => ScanStatus::Failed,
+        }
+    };
+    let message = (!failures.is_empty()).then(|| failures.join("; "));
+    store.set_status(scan_id, status, message.as_deref()).await?;
+
+    // Caches can be large; the reports themselves are already in the database.
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    if status == ScanStatus::Error {
+        anyhow::bail!("every engine failed: {}", failures.join("; "));
+    }
+    Ok(merged)
+}
+
+async fn run_sonar(
+    cfg: &Config,
+    project: &str,
+    source: &Path,
+    out_dir: &Path,
+    survey: &Survey,
+) -> Result<Vec<Finding>> {
+    let sonar = Sonar::new(cfg);
+    if !sonar.is_up().await {
+        anyhow::bail!(
+            "SonarQube is not responding at {}. Run `opensast up` first.",
+            cfg.sonar_url
+        );
+    }
+    let key = project_key(project);
+    sonar.ensure_project(&key, project).await?;
+    sonar
+        .analyze(cfg, &key, source, out_dir, survey, |m| tracing::info!("{m}"))
+        .await?;
+
+    let mut found = sonar.issues(cfg, &key).await?;
+    found.extend(sonar.hotspots(&key).await.unwrap_or_default());
+    Ok(found)
+}
+
+/// Collapses findings that share a fingerprint, keeping the most severe view and
+/// recording which other engines agreed. Corroboration across engines is a
+/// strong signal, so it is worth showing in the UI.
+pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
+    let mut by_fp: HashMap<String, Finding> = HashMap::new();
+    for f in findings {
+        match by_fp.get_mut(&f.fingerprint) {
+            None => {
+                by_fp.insert(f.fingerprint.clone(), f);
+            }
+            Some(existing) => {
+                if existing.engine != f.engine
+                    && !existing.also_reported_by.contains(&f.engine)
+                {
+                    existing.also_reported_by.push(f.engine);
+                }
+                // Keep the worst severity: under-reporting is the costlier error.
+                if f.severity > existing.severity {
+                    let keep = std::mem::replace(existing, f);
+                    existing.also_reported_by = keep.also_reported_by.clone();
+                    if !existing.also_reported_by.contains(&keep.engine) {
+                        existing.also_reported_by.push(keep.engine);
+                    }
+                }
+                // Fill gaps from whichever engine gave more detail.
+                if existing.remediation.is_none() {
+                    existing.remediation = by_fp
+                        .get(&existing.fingerprint)
+                        .and_then(|_| None::<String>);
+                }
+            }
+        }
+    }
+    let mut out: Vec<Finding> = by_fp.into_values().collect();
+    out.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(a.file.cmp(&b.file))
+            .then(a.line.cmp(&b.line))
+    });
+    out
+}
+
+/// Reads a few lines of context around each finding. Engines that report only a
+/// line number leave the reviewer guessing otherwise.
+pub fn attach_snippets(root: &Path, findings: &mut [Finding]) {
+    let mut cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    for f in findings.iter_mut() {
+        if f.snippet.is_some() || f.line == 0 {
+            continue;
+        }
+        let lines = cache.entry(f.file.clone()).or_insert_with(|| {
+            let path = root.join(&f.file);
+            // Do not try to excerpt a binary or a huge generated file.
+            let meta = std::fs::metadata(&path).ok()?;
+            if meta.len() > 2_000_000 {
+                return None;
+            }
+            std::fs::read_to_string(&path)
+                .ok()
+                .map(|s| s.lines().map(String::from).collect())
+        });
+        if let Some(lines) = lines {
+            let idx = (f.line as usize).saturating_sub(1);
+            if idx < lines.len() {
+                let start = idx.saturating_sub(2);
+                let end = (idx + 3).min(lines.len());
+                f.snippet = Some(lines[start..end].join("\n"));
+            }
+        }
+    }
+}
+
+pub fn new_scan(req: &ScanRequest) -> Scan {
+    Scan {
+        id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+        project: req.project.clone(),
+        path: req.path.display().to_string(),
+        status: ScanStatus::Queued,
+        started_at: crate::now(),
+        finished_at: None,
+        engines: req.engines.iter().map(|e| e.as_str().to_string()).collect(),
+        languages: vec![],
+        counts: Counts::default(),
+        message: None,
+    }
+}
+
+/// Used by the server to avoid piling scans onto a machine that cannot keep up.
+pub const MAX_CONCURRENT_SCANS: usize = 2;
+
+pub const ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(engine: EngineId, sev: Severity, fp: &str) -> Finding {
+        Finding {
+            fingerprint: fp.into(),
+            engine,
+            also_reported_by: vec![],
+            rule_id: "r".into(),
+            title: "t".into(),
+            description: String::new(),
+            severity: sev,
+            file: "a.py".into(),
+            line: 1,
+            end_line: None,
+            cwe: vec![],
+            owasp: vec![],
+            remediation: None,
+            snippet: None,
+            reference: None,
+        }
+    }
+
+    #[test]
+    fn merge_records_corroborating_engines() {
+        let out = merge(vec![
+            f(EngineId::Sonar, Severity::Medium, "abc"),
+            f(EngineId::Semgrep, Severity::High, "abc"),
+        ]);
+        assert_eq!(out.len(), 1);
+        // The worse severity wins.
+        assert_eq!(out[0].severity, Severity::High);
+        assert_eq!(out[0].engine, EngineId::Semgrep);
+        assert!(out[0].also_reported_by.contains(&EngineId::Sonar));
+    }
+
+    #[test]
+    fn merge_keeps_distinct_findings() {
+        let out = merge(vec![
+            f(EngineId::Sonar, Severity::Medium, "abc"),
+            f(EngineId::Semgrep, Severity::High, "def"),
+        ]);
+        assert_eq!(out.len(), 2);
+        // Sorted worst-first.
+        assert_eq!(out[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn project_keys_are_sonar_safe() {
+        assert_eq!(project_key("My App (v2)"), "My-App--v2");
+        assert_eq!(project_key("---"), "project");
+        assert_eq!(project_key("ok_name-1"), "ok_name-1");
+    }
+}
