@@ -1,0 +1,522 @@
+//! OpenSAST — automated SAST on top of SonarQube Community Edition.
+
+mod config;
+mod detect;
+mod docker;
+mod engines;
+mod model;
+mod report;
+mod scan;
+mod server;
+mod sonar;
+mod store;
+
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{RwLock, Semaphore};
+
+use config::Config;
+use model::{EngineId, ScanStatus, Severity};
+use scan::ScanRequest;
+use sonar::Sonar;
+use store::Store;
+
+/// The Compose stack is baked into the binary so `opensast up` works from any
+/// directory, not just a checkout.
+const COMPOSE: &str = include_str!("../docker-compose.yml");
+
+pub fn now() -> String {
+    chrono::Utc::now().to_rfc3339()
+}
+
+#[derive(Parser)]
+#[command(
+    name = "opensast",
+    version,
+    about = "Automated SAST on top of SonarQube Community Edition",
+    long_about = "Runs SonarQube Community Edition alongside Semgrep, gitleaks and Trivy, \
+                  merges their findings into one deduplicated set, and serves a dashboard."
+)]
+struct Cli {
+    /// Where to keep the database, config and analysis token.
+    #[arg(long, global = true, env = "OPENSAST_HOME")]
+    home: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Start SonarQube, wait for it to be ready, and provision an analysis token.
+    Up {
+        /// Give up waiting after this many seconds. First boot is slow.
+        #[arg(long, default_value_t = 300)]
+        timeout: u64,
+    },
+    /// Stop the stack.
+    Down {
+        /// Also delete the volumes. This erases all SonarQube history.
+        #[arg(long)]
+        volumes: bool,
+    },
+    /// Serve the dashboard.
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:7878")]
+        bind: String,
+        /// Bind to a non-loopback address. Read the warning first: the API
+        /// mounts arbitrary host paths into containers.
+        #[arg(long)]
+        allow_remote: bool,
+    },
+    /// Scan a directory and print the results.
+    Scan {
+        /// Directory to scan. Defaults to the working directory.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Project name. Defaults to the directory name.
+        #[arg(long)]
+        project: Option<String>,
+        /// Comma-separated subset of engines, e.g. `semgrep,trivy`.
+        #[arg(long, value_delimiter = ',')]
+        engines: Option<Vec<String>>,
+        /// Write a SARIF report here.
+        #[arg(long)]
+        sarif: Option<PathBuf>,
+        /// Write an HTML report here.
+        #[arg(long)]
+        html: Option<PathBuf>,
+        /// Exit 0 even when the quality gate fails.
+        #[arg(long)]
+        no_gate: bool,
+    },
+    /// Re-export a stored scan.
+    Report {
+        scan_id: String,
+        #[arg(long, value_parser = ["sarif", "html"], default_value = "html")]
+        format: String,
+        /// Write here instead of stdout.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// List the scans on record.
+    Scans {
+        #[arg(long, default_value_t = 20)]
+        limit: u32,
+    },
+    /// Show what each engine contributes.
+    Engines,
+    /// Check that everything OpenSAST depends on is working.
+    Doctor,
+}
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("OPENSAST_LOG")
+                .unwrap_or_else(|_| "opensast=info,tower_http=warn".into()),
+        )
+        .with_target(false)
+        .init();
+
+    if let Err(e) = real_main().await {
+        eprintln!("\x1b[31merror:\x1b[0m {e:#}");
+        std::process::exit(2);
+    }
+}
+
+async fn real_main() -> Result<()> {
+    let cli = Cli::parse();
+    let dir = config::state_dir(cli.home.clone());
+    let mut cfg = Config::load(&dir)?;
+
+    match cli.command {
+        Command::Up { timeout } => {
+            docker::daemon_ready().await?;
+            let compose_path = dir.join("sonarqube-compose.yml");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&compose_path, COMPOSE)?;
+
+            println!("starting SonarQube Community Edition…");
+            let out = docker::compose(&compose_path, &["-p", "opensast", "up", "-d"]).await?;
+            if !out.ok() {
+                anyhow::bail!("`docker compose up` failed:\n{}", out.stderr.trim());
+            }
+
+            let sonar_wait = Sonar::new(&cfg);
+            sonar_wait
+                .wait_until_up(Duration::from_secs(timeout), |m| println!("  {m}"))
+                .await?;
+
+            let mut sonar = Sonar::new(&cfg);
+            sonar.provision(&mut cfg, |m| println!("  {m}")).await?;
+            cfg.save(&dir)?;
+
+            println!("\nSonarQube  {}", cfg.sonar_url);
+            println!("  login     admin");
+            println!(
+                "  password  {} (also in {})",
+                cfg.sonar_password.as_deref().unwrap_or("(unchanged)"),
+                dir.join("config.json").display()
+            );
+            println!("\nNext: opensast scan /path/to/repo   or   opensast serve");
+        }
+
+        Command::Down { volumes } => {
+            let compose_path = dir.join("sonarqube-compose.yml");
+            if !compose_path.exists() {
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(&compose_path, COMPOSE)?;
+            }
+            let mut args = vec!["-p", "opensast", "down"];
+            if volumes {
+                args.push("--volumes");
+                println!("stopping the stack and deleting its volumes…");
+            } else {
+                println!("stopping the stack (volumes kept)…");
+            }
+            let out = docker::compose(&compose_path, &args).await?;
+            if !out.ok() {
+                anyhow::bail!("`docker compose down` failed:\n{}", out.stderr.trim());
+            }
+            println!("stopped");
+        }
+
+        Command::Serve { bind, allow_remote } => {
+            let addr: SocketAddr = bind.parse().with_context(|| format!("bad address: {bind}"))?;
+            if !addr.ip().is_loopback() && !allow_remote {
+                anyhow::bail!(
+                    "refusing to bind {addr}. The API mounts host directories into containers, so \
+                     anyone who can reach it can read any file this process can read. Put it behind \
+                     authentication first, then pass --allow-remote."
+                );
+            }
+            if !addr.ip().is_loopback() {
+                tracing::warn!(
+                    "bound to {addr} with --allow-remote: this API is unauthenticated and can read \
+                     any file this process can read"
+                );
+            }
+
+            let store = Store::open(&dir)?;
+            let state = server::AppState {
+                store,
+                cfg: Arc::new(RwLock::new(cfg)),
+                state_dir: dir.clone(),
+                slots: Arc::new(Semaphore::new(scan::MAX_CONCURRENT_SCANS)),
+            };
+            println!("dashboard: http://{addr}");
+            server::serve(state, addr).await?;
+        }
+
+        Command::Scan {
+            path,
+            project,
+            engines: chosen,
+            sarif,
+            html,
+            no_gate,
+        } => {
+            let store = Store::open(&dir)?;
+            let canonical = path
+                .canonicalize()
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            let project = project.unwrap_or_else(|| {
+                canonical
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "project".into())
+            });
+            let ids = resolve_engines(chosen.as_deref(), &cfg)?;
+
+            println!(
+                "scanning {} with {}",
+                canonical.display(),
+                ids.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ")
+            );
+
+            let req = ScanRequest {
+                project: project.clone(),
+                path: canonical,
+                engines: ids,
+            };
+            let record = scan::new_scan(&req);
+            let scan_id = record.id.clone();
+            store.create_scan(&record).await?;
+
+            let findings = scan::run(&store, &cfg, req, &scan_id).await?;
+            let scan_row = store
+                .scan(&scan_id)
+                .await?
+                .context("scan vanished from the database")?;
+
+            print_summary(&scan_row, &findings);
+
+            if let Some(p) = sarif {
+                let body = report::sarif(&scan_row, &findings);
+                std::fs::write(&p, serde_json::to_vec_pretty(&body)?)?;
+                println!("SARIF written to {}", p.display());
+            }
+            if let Some(p) = html {
+                std::fs::write(&p, report::html(&scan_row, &findings))?;
+                println!("HTML written to {}", p.display());
+            }
+
+            if let Err(msg) = cfg.gate.evaluate(&scan_row.counts) {
+                println!("\n\x1b[31m{msg}\x1b[0m");
+                if !no_gate {
+                    std::process::exit(1);
+                }
+            } else {
+                println!("\n\x1b[32mquality gate passed\x1b[0m");
+            }
+        }
+
+        Command::Report {
+            scan_id,
+            format,
+            out,
+        } => {
+            let store = Store::open(&dir)?;
+            let scan_row = store
+                .scan(&scan_id)
+                .await?
+                .with_context(|| format!("no scan with id {scan_id}"))?;
+            let findings = store.findings(&scan_id).await?;
+            let body = match format.as_str() {
+                "sarif" => serde_json::to_string_pretty(&report::sarif(&scan_row, &findings))?,
+                _ => report::html(&scan_row, &findings),
+            };
+            match out {
+                Some(p) => {
+                    std::fs::write(&p, body)?;
+                    println!("written to {}", p.display());
+                }
+                None => println!("{body}"),
+            }
+        }
+
+        Command::Scans { limit } => {
+            let store = Store::open(&dir)?;
+            let scans = store.scans(limit).await?;
+            if scans.is_empty() {
+                println!("no scans yet — try `opensast scan .`");
+            }
+            for s in scans {
+                println!(
+                    "{}  {:<24} {:<8} {:>3}C {:>3}H {:>3}M  {}",
+                    s.id,
+                    truncate(&s.project, 24),
+                    s.status.as_str(),
+                    s.counts.critical,
+                    s.counts.high,
+                    s.counts.medium,
+                    s.started_at,
+                );
+            }
+        }
+
+        Command::Engines => {
+            println!("SonarQube Community Edition provides the base analysis. These fill its gaps:\n");
+            for id in EngineId::all() {
+                let purpose = match id {
+                    EngineId::Sonar => {
+                        "Bugs, vulnerabilities and security hotspots across 20+ languages."
+                    }
+                    other => engines::engine(other).purpose(),
+                };
+                let on = cfg.engines.iter().any(|e| e == id.as_str());
+                println!(
+                    "  [{}] {:<9} {}",
+                    if on { "x" } else { " " },
+                    id.as_str(),
+                    purpose
+                );
+            }
+        }
+
+        Command::Doctor => {
+            let mut problems = 0;
+
+            match docker::daemon_ready().await {
+                Ok(()) => println!("  \x1b[32mok\x1b[0m    Docker daemon reachable"),
+                Err(e) => {
+                    println!("  \x1b[31mfail\x1b[0m  {e}");
+                    problems += 1;
+                }
+            }
+
+            let sonar = Sonar::new(&cfg);
+            match sonar.status().await {
+                Ok(s) if s == "UP" => println!("  \x1b[32mok\x1b[0m    SonarQube is UP at {}", cfg.sonar_url),
+                Ok(s) => {
+                    println!("  \x1b[33mwarn\x1b[0m  SonarQube status is {s} — still starting?");
+                    problems += 1;
+                }
+                Err(_) => {
+                    println!(
+                        "  \x1b[31mfail\x1b[0m  SonarQube unreachable at {} — run `opensast up`",
+                        cfg.sonar_url
+                    );
+                    problems += 1;
+                }
+            }
+
+            if cfg.sonar_token.is_some() {
+                println!("  \x1b[32mok\x1b[0m    analysis token present");
+            } else {
+                println!("  \x1b[33mwarn\x1b[0m  no analysis token — run `opensast up`");
+                problems += 1;
+            }
+
+            for image in [
+                &cfg.images.sonar_scanner,
+                &cfg.images.semgrep,
+                &cfg.images.gitleaks,
+                &cfg.images.trivy,
+            ] {
+                if docker::image_present(image).await {
+                    println!("  \x1b[32mok\x1b[0m    {image}");
+                } else {
+                    println!("  \x1b[33mwarn\x1b[0m  {image} not pulled yet (will pull on first use)");
+                }
+            }
+
+            if problems == 0 {
+                println!("\neverything looks good");
+            } else {
+                println!("\n{problems} thing(s) need attention");
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn resolve_engines(chosen: Option<&[String]>, cfg: &Config) -> Result<Vec<EngineId>> {
+    let names: Vec<String> = match chosen {
+        Some(list) if !list.is_empty() => list.to_vec(),
+        _ => cfg.engines.clone(),
+    };
+    let mut ids = vec![];
+    for n in &names {
+        match EngineId::parse(n) {
+            Some(id) if !ids.contains(&id) => ids.push(id),
+            Some(_) => {}
+            None => anyhow::bail!(
+                "unknown engine `{n}`. Known engines: sonar, semgrep, gitleaks, trivy"
+            ),
+        }
+    }
+    if ids.is_empty() {
+        anyhow::bail!("no engines selected");
+    }
+    Ok(ids)
+}
+
+fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
+    let c = &scan_row.counts;
+    println!(
+        "\n{} finding(s): {} critical, {} high, {} medium, {} low, {} info",
+        c.total(),
+        c.critical,
+        c.high,
+        c.medium,
+        c.low,
+        c.info
+    );
+    if let Some(msg) = &scan_row.message {
+        println!("\x1b[33mnote:\x1b[0m {msg}");
+    }
+
+    // Only the top of the list; the full set is in the dashboard and reports.
+    let worth_showing: Vec<_> = findings
+        .iter()
+        .filter(|f| f.severity >= Severity::High)
+        .take(20)
+        .collect();
+    if !worth_showing.is_empty() {
+        println!();
+        for f in &worth_showing {
+            let loc = if f.line > 0 {
+                format!("{}:{}", f.file, f.line)
+            } else {
+                f.file.clone()
+            };
+            println!(
+                "  \x1b[1m{:<8}\x1b[0m {:<9} {}\n           {} \x1b[2m({})\x1b[0m",
+                f.severity.as_str(),
+                f.engine.as_str(),
+                truncate(&f.title, 90),
+                loc,
+                f.rule_id
+            );
+        }
+        let remaining = findings
+            .iter()
+            .filter(|f| f.severity >= Severity::High)
+            .count()
+            .saturating_sub(worth_showing.len());
+        if remaining > 0 {
+            println!("  … and {remaining} more at high or above");
+        }
+    }
+
+    println!("\nscan id: {}  (opensast report {})", scan_row.id, scan_row.id);
+    if scan_row.status == ScanStatus::Error {
+        println!("\x1b[31mthe scan did not complete cleanly\x1b[0m");
+    }
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    let s = s.replace('\n', " ");
+    if s.chars().count() <= n {
+        return s;
+    }
+    let cut: String = s.chars().take(n.saturating_sub(1)).collect();
+    format!("{cut}…")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_and_dedupes_engines() {
+        let cfg = Config::default();
+        let ids = resolve_engines(Some(&["semgrep".into(), "semgrep".into(), "trivy".into()]), &cfg)
+            .unwrap();
+        assert_eq!(ids, vec![EngineId::Semgrep, EngineId::Trivy]);
+    }
+
+    #[test]
+    fn falls_back_to_configured_engines() {
+        let cfg = Config::default();
+        let ids = resolve_engines(None, &cfg).unwrap();
+        assert_eq!(ids.len(), 4);
+    }
+
+    #[test]
+    fn rejects_unknown_engine_by_name() {
+        let cfg = Config::default();
+        let err = resolve_engines(Some(&["nope".into()]), &cfg).unwrap_err();
+        assert!(err.to_string().contains("unknown engine"));
+    }
+
+    #[test]
+    fn truncate_is_char_safe() {
+        assert_eq!(truncate("abc", 10), "abc");
+        assert_eq!(truncate("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn embedded_compose_is_parseable_enough() {
+        assert!(COMPOSE.contains("sonarqube:community"));
+        assert!(COMPOSE.contains("name: opensast"));
+    }
+}
