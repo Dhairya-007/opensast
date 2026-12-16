@@ -290,6 +290,7 @@ mod tests {
             remediation: Some("Do not pass user input to exec().".into()),
             snippet: Some("exec(q)".into()),
             reference: Some("https://example.test/r".into()),
+            suppressed: false,
         };
         f.compute_fingerprint();
         let scan = Scan {

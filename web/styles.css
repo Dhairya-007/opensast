@@ -228,6 +228,9 @@ button[disabled] { opacity: .5; cursor: progress; }
 .pill.info { background: #3f3f46; color: #f4f4f5; }
 .pill.new { background: var(--accent); color: var(--accent-fg); }
 .pill.agree { background: #166534; color: #dcfce7; }
+.pill.suppressed { background: transparent; color: var(--muted); border: 1px solid var(--line); }
+.finding.is-suppressed { opacity: .62; }
+.finding.is-suppressed:hover, .finding.is-suppressed[open] { opacity: 1; }
 .f-title { font-weight: 600; font-size: .875rem; }
 .f-meta { grid-column: 2; color: var(--muted); font-size: .75rem;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }

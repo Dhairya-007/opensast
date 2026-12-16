@@ -10,6 +10,7 @@ mod scan;
 mod server;
 mod sonar;
 mod store;
+mod suppress;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};

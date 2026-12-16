@@ -102,8 +102,8 @@ impl Store {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO findings
                  (scan_id, fingerprint, engine, also, rule_id, title, description, severity,
-                  file, line, end_line, cwe, owasp, remediation, snippet, reference)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+                  file, line, end_line, cwe, owasp, remediation, snippet, reference, suppressed)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
             )?;
             for f in findings {
                 stmt.execute(params![
@@ -127,6 +127,7 @@ impl Store {
                     f.remediation,
                     f.snippet,
                     f.reference,
+                    f.suppressed,
                 ])?;
             }
         }
@@ -138,7 +139,7 @@ impl Store {
         let c = self.conn.lock().await;
         let mut stmt = c.prepare(
             "SELECT fingerprint, engine, also, rule_id, title, description, severity, file,
-                    line, end_line, cwe, owasp, remediation, snippet, reference
+                    line, end_line, cwe, owasp, remediation, snippet, reference, suppressed
              FROM findings WHERE scan_id=?1",
         )?;
         let mut out = stmt
@@ -165,13 +166,16 @@ impl Store {
                     remediation: r.get(12)?,
                     snippet: r.get(13)?,
                     reference: r.get(14)?,
+                    suppressed: r.get(15)?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        // Worst first: that is the order a reviewer wants to work in.
+        // Worst first, with suppressed findings last: that is the order a
+        // reviewer wants to work in.
         out.sort_by(|a, b| {
-            b.severity
-                .cmp(&a.severity)
+            a.suppressed
+                .cmp(&b.suppressed)
+                .then(b.severity.cmp(&a.severity))
                 .then(a.file.cmp(&b.file))
                 .then(a.line.cmp(&b.line))
         });
@@ -244,7 +248,10 @@ impl Store {
 
 fn counts_inner(c: &Connection, scan_id: &str) -> Result<Counts> {
     let mut stmt =
-        c.prepare("SELECT severity, COUNT(*) FROM findings WHERE scan_id=?1 GROUP BY severity")?;
+        c.prepare(
+            "SELECT severity, COUNT(*) FROM findings
+             WHERE scan_id=?1 AND suppressed=0 GROUP BY severity",
+        )?;
     let mut counts = Counts::default();
     let rows = stmt.query_map(params![scan_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))
@@ -316,6 +323,7 @@ CREATE TABLE IF NOT EXISTS findings (
     remediation TEXT,
     snippet     TEXT,
     reference   TEXT,
+    suppressed  INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (scan_id, fingerprint)
 );
 CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan_id);

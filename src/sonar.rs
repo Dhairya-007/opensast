@@ -393,6 +393,7 @@ impl Sonar {
                 remediation: None,
                 snippet: None,
                 reference: None,
+                suppressed: false,
             };
             f.compute_fingerprint();
             out.push(f);
@@ -425,6 +426,7 @@ fn issue_to_finding(i: &Value, project_key: &str) -> Finding {
         remediation: None,
         snippet: None,
         reference: None,
+        suppressed: false,
     };
     if let Some(effort) = i["effort"].as_str() {
         f.remediation = Some(format!("SonarQube estimates about {effort} to fix."));

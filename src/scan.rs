@@ -12,6 +12,7 @@ use crate::docker;
 use crate::engines;
 use crate::model::{Counts, EngineId, Finding, Scan, ScanStatus};
 use crate::sonar::Sonar;
+use crate::suppress::Suppressions;
 use crate::store::Store;
 
 pub struct ScanRequest {
@@ -159,6 +160,20 @@ pub async fn run(
         .await;
     }
 
+    // Suppressions are read from the repository being scanned, so the list
+    // travels with the code and is reviewed like any other change.
+    let suppressions = Suppressions::load(&source);
+    if !suppressions.is_empty() {
+        let n = apply_suppressions(&suppressions, &mut merged);
+        log(&format!(
+            "{} suppression rule(s) from {}; {} finding(s) marked as accepted",
+            suppressions.len(),
+            Suppressions::FILENAME,
+            n
+        ))
+        .await;
+    }
+
     attach_snippets(&source, &mut merged);
     store.save_findings(scan_id, &merged).await?;
 
@@ -260,6 +275,18 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
             .then(a.line.cmp(&b.line))
     });
     out
+}
+
+/// Marks findings matching `.opensast-ignore`. Returns how many were marked.
+pub fn apply_suppressions(s: &Suppressions, findings: &mut [Finding]) -> usize {
+    let mut n = 0;
+    for f in findings.iter_mut() {
+        if s.matches(&f.fingerprint, &f.rule_id, &f.file) {
+            f.suppressed = true;
+            n += 1;
+        }
+    }
+    n
 }
 
 /// Folds a duplicate's engine and any detail the surviving finding is missing.
@@ -364,6 +391,7 @@ mod tests {
             remediation: None,
             snippet: None,
             reference: None,
+            suppressed: false,
         }
     }
 
@@ -403,6 +431,36 @@ mod tests {
         assert_eq!(out.len(), 2);
         // Sorted worst-first.
         assert_eq!(out[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn suppressed_findings_are_marked_but_kept() {
+        let mut findings = vec![
+            f(EngineId::Semgrep, Severity::Critical, "keep"),
+            f(EngineId::Semgrep, Severity::Critical, "hide"),
+        ];
+        findings[1].file = "tests/fixture.py".into();
+
+        let s = Suppressions::parse("path:tests/**");
+        assert_eq!(apply_suppressions(&s, &mut findings), 1);
+
+        // Kept in the list, so the backlog stays visible...
+        assert_eq!(findings.len(), 2);
+        assert!(findings[1].suppressed);
+        // ...but excluded from the counts the gate reads.
+        let counts = Counts::from_findings(&findings);
+        assert_eq!(counts.critical, 1);
+        assert!(crate::model::Gate::default().evaluate(&counts).is_err());
+    }
+
+    #[test]
+    fn suppressing_everything_passes_the_gate() {
+        let mut findings = vec![f(EngineId::Semgrep, Severity::Critical, "x")];
+        let s = Suppressions::parse("path:**");
+        apply_suppressions(&s, &mut findings);
+        let counts = Counts::from_findings(&findings);
+        assert_eq!(counts.total(), 0);
+        assert!(crate::model::Gate::default().evaluate(&counts).is_ok());
     }
 
     #[test]

@@ -153,6 +153,7 @@ fn base(engine: EngineId, severity: Severity, file: String, line: u32) -> Findin
         remediation: None,
         snippet: None,
         reference: None,
+        suppressed: false,
     }
 }
 

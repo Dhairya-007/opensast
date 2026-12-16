@@ -102,6 +102,11 @@ pub struct Finding {
     /// Link to upstream rule documentation, when the engine gives one.
     #[serde(default)]
     pub reference: Option<String>,
+    /// Matched an entry in `.opensast-ignore`. Suppressed findings are kept and
+    /// shown, but excluded from the counts the quality gate reads, so an
+    /// accepted backlog stays visible instead of vanishing.
+    #[serde(default)]
+    pub suppressed: bool,
 }
 
 impl Finding {
@@ -184,9 +189,10 @@ pub struct Counts {
 }
 
 impl Counts {
+    /// Suppressed findings are excluded: these counts feed the quality gate.
     pub fn from_findings(findings: &[Finding]) -> Counts {
         let mut c = Counts::default();
-        for f in findings {
+        for f in findings.iter().filter(|f| !f.suppressed) {
             match f.severity {
                 Severity::Critical => c.critical += 1,
                 Severity::High => c.high += 1,
@@ -253,6 +259,7 @@ mod tests {
             remediation: None,
             snippet: None,
             reference: None,
+            suppressed: false,
         };
         f.compute_fingerprint();
         f

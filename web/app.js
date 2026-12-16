@@ -236,13 +236,16 @@ function renderFindings() {
 
   let findings = state.findings;
   if ($('f-new').checked) findings = findings.filter((f) => f.is_new);
+  // Accepted findings are hidden by default but never dropped: the backlog is
+  // still there, and one click shows it.
+  if (!$('f-suppressed').checked) findings = findings.filter((f) => !f.suppressed);
 
   if (!findings.length) {
     wrap.append(
       emptyState(
         'Nothing to show',
         state.findings.length
-          ? 'No finding matches these filters.'
+          ? 'No finding matches these filters. Some may be accepted via .opensast-ignore — tick "Accepted" to include them.'
           : 'This scan reported no findings. Check that the engine list covers the languages in this repository.'
       )
     );
@@ -255,7 +258,7 @@ function renderFindings() {
 }
 
 function renderFinding(f) {
-  const details = el('details', 'finding');
+  const details = el('details', `finding${f.suppressed ? ' is-suppressed' : ''}`);
   const summary = el('summary');
 
   const badges = el('div', 'badges');
@@ -263,6 +266,11 @@ function renderFinding(f) {
   if (f.is_new) {
     const p = el('span', 'pill new', 'new');
     p.title = 'Not present in any earlier scan of this project';
+    badges.append(p);
+  }
+  if (f.suppressed) {
+    const p = el('span', 'pill suppressed', 'accepted');
+    p.title = `Matched a rule in ${'.opensast-ignore'}; excluded from the quality gate`;
     badges.append(p);
   }
   if (f.also_reported_by && f.also_reported_by.length) {
@@ -354,6 +362,7 @@ for (const id of ['f-sev', 'f-engine']) {
   $(id).addEventListener('change', () => refreshSelected());
 }
 $('f-new').addEventListener('change', renderFindings);
+$('f-suppressed').addEventListener('change', renderFindings);
 $('q').addEventListener('input', () => {
   clearTimeout(filterTimer);
   filterTimer = setTimeout(() => refreshSelected(), 250);
