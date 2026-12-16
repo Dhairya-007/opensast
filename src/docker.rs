@@ -92,6 +92,11 @@ pub struct ContainerRun<'a> {
     pub args: Vec<String>,
     pub network: Option<&'a str>,
     pub env: Vec<(String, String)>,
+    /// Values that must not appear in the command line. These are set on the
+    /// `docker` process itself and forwarded with `-e NAME`, so the value lives
+    /// in /proc/<pid>/environ, which only the owner can read, instead of
+    /// /proc/<pid>/cmdline, which is world-readable.
+    pub secret_env: Vec<(String, String)>,
 }
 
 pub async fn run_scanner(run: ContainerRun<'_>) -> Result<Output> {
@@ -123,10 +128,30 @@ pub async fn run_scanner(run: ContainerRun<'_>) -> Result<Output> {
         args.push("-e".into());
         args.push(format!("{k}={v}"));
     }
+    // Name only: docker reads the value from its own environment.
+    for (k, _) in &run.secret_env {
+        args.push("-e".into());
+        args.push(k.clone());
+    }
     args.push(run.image.to_string());
     args.extend(run.args);
 
-    docker(&args).await
+    docker_with_env(&args, &run.secret_env).await
+}
+
+/// Runs `docker` with extra environment variables that must stay out of argv.
+async fn docker_with_env(args: &[String], env: &[(String, String)]) -> Result<Output> {
+    let mut cmd = Command::new("docker");
+    cmd.args(args);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().await.context("spawning `docker`")?;
+    Ok(Output {
+        status: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
 }
 
 /// `docker compose` (v2 plugin) with v1 `docker-compose` as a fallback.

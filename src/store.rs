@@ -81,6 +81,18 @@ impl Store {
         Ok(())
     }
 
+    /// Records where a scan's source actually is.
+    ///
+    /// A scan created from a git URL has nowhere to point until the clone
+    /// finishes, so it is recorded with a placeholder and corrected here. The
+    /// file endpoint serves relative to this value, so leaving the placeholder
+    /// in place made the state directory browsable.
+    pub async fn set_scan_path(&self, id: &str, path: &str) -> Result<()> {
+        let c = self.conn.lock().await;
+        c.execute("UPDATE scans SET path=?2 WHERE id=?1", params![id, path])?;
+        Ok(())
+    }
+
     pub async fn set_languages(&self, id: &str, langs: &[String]) -> Result<()> {
         let c = self.conn.lock().await;
         c.execute(

@@ -76,6 +76,16 @@ function ago(iso) {
 
 const totalOf = (c) => SEVS.reduce((n, k) => n + (c?.[k] || 0), 0);
 
+/**
+ * Only http(s) links are followed. Reference URLs come from engine rule
+ * metadata, which is not ours: a rule pack or a custom rule source could put a
+ * `javascript:` URL there, and assigning it to href would make it a one-click
+ * script execution in the dashboard.
+ */
+function safeHref(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url) ? url : null;
+}
+
 // ------------------------------------------------------------ connection --
 
 async function refreshAuth() {
@@ -1188,14 +1198,16 @@ async function select(fp) {
   meta.append(el('span', null, f.engine));
   meta.append(el('span', null, f.rule_id));
   meta.append(el('span', null, f.category));
-  if (f.deep_link) {
+  const deep = safeHref(f.deep_link);
+  if (deep) {
     const a = el('a', null, f.engine === 'sonar' ? 'Open in SonarQube \u2197' : 'Open in tool \u2197');
-    a.href = f.deep_link; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    a.href = deep; a.target = '_blank'; a.rel = 'noopener noreferrer';
     meta.append(a);
   }
-  if (f.reference) {
+  const ref = safeHref(f.reference);
+  if (ref) {
     const a = el('a', null, 'Rule docs \u2197');
-    a.href = f.reference; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    a.href = ref; a.target = '_blank'; a.rel = 'noopener noreferrer';
     meta.append(a);
   }
 

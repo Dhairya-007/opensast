@@ -68,6 +68,7 @@ pub async fn run(
         args: plan.args,
         network: plan.network.as_deref(),
         env: plan.env,
+        secret_env: vec![],
     })
     .await?;
 

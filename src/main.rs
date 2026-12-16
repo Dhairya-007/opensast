@@ -35,8 +35,12 @@ use store::Store;
 /// directory, not just a checkout.
 const COMPOSE: &str = include_str!("../docker-compose.yml");
 
+/// One timestamp format everywhere: RFC 3339 in UTC, which sorts lexically and
+/// is what the database, the API and the reports all store.
 pub fn now() -> String {
-    chrono::Utc::now().to_rfc3339()
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| String::from("1970-01-01T00:00:00Z"))
 }
 
 #[derive(Parser)]
@@ -76,7 +80,7 @@ enum Command {
         bind: String,
         /// Bind to a non-loopback address. Read the warning first: the API
         /// mounts arbitrary host paths into containers.
-        #[arg(long)]
+        #[arg(long, env = "OPENSAST_ALLOW_REMOTE")]
         allow_remote: bool,
     },
     /// Scan a directory and print the results.

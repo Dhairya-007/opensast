@@ -194,8 +194,13 @@ impl Sonar {
             }
         }
 
-        // Token names must be unique per user, so include a timestamp.
-        let name = format!("opensast-{}", chrono::Utc::now().format("%Y%m%d%H%M%S"));
+        // Token names must be unique per user, so stamp it.
+        let stamp = time::OffsetDateTime::now_utc()
+            .format(time::macros::format_description!(
+                "[year][month][day][hour][minute][second]"
+            ))
+            .unwrap_or_else(|_| "0".into());
+        let name = format!("opensast-{stamp}");
         let res = self
             .post_as("/api/user_tokens/generate", "admin", &admin_pass)
             .form(&[("name", name.as_str())])
@@ -443,7 +448,6 @@ impl Sonar {
 
         let mut args = vec![
             format!("-Dsonar.host.url={}", cfg.sonar_internal_url),
-            format!("-Dsonar.token={token}"),
             format!("-Dsonar.projectKey={project_key}"),
             format!("-Dsonar.projectName={project_key}"),
             "-Dsonar.sources=.".to_string(),
@@ -468,6 +472,11 @@ impl Sonar {
             args,
             network: Some(&cfg.sonar_network),
             env: vec![],
+            // sonar-scanner reads SONAR_TOKEN natively. Passing it as
+            // -Dsonar.token= put the credential in the docker command line,
+            // where `ps auxww` and a world-readable /proc/<pid>/cmdline expose
+            // it to every other user on the machine.
+            secret_env: vec![("SONAR_TOKEN".to_string(), token.clone())],
         })
         .await?;
 

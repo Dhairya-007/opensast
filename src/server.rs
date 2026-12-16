@@ -486,6 +486,11 @@ async fn add_codebase(
 
                 let shown = dest.display().to_string();
                 let _ = bg.store.set_project_path(&bg_key, &shown).await;
+                // Correct the placeholder the scan was created with. The file
+                // endpoint reads relative to this, so until it is set the
+                // state directory — which holds the SonarQube token — is what
+                // gets served.
+                let _ = bg.store.set_scan_path(&bg_id, &shown).await;
 
                 let req = ScanRequest {
                     project: bg_key,
@@ -798,7 +803,26 @@ async fn get_source(
     let Some(scan) = st.store.scan(&id).await? else {
         return Ok(not_found());
     };
-    match crate::source::read(std::path::Path::new(&scan.path), &q.path) {
+    // Belt and braces: whatever a scan row claims, the state directory holds
+    // the SonarQube token and admin password and is never a source tree.
+    let root = std::path::Path::new(&scan.path);
+    // Note the direction: a root *inside* the state directory is fine, because
+    // cloned repositories live in state_dir/repos/<name>. What must be refused
+    // is a root that IS the state directory, or one that contains it, since
+    // either exposes config.json and the database.
+    if let (Ok(root_real), Ok(state_real)) = (root.canonicalize(), st.state_dir.canonicalize()) {
+        if state_real.starts_with(&root_real) {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "error": "this scan has no source tree to read from yet"
+                })),
+            )
+                .into_response());
+        }
+    }
+
+    match crate::source::read(root, &q.path) {
         Ok(f) => Ok(Json(json!({
             "path": f.path,
             "lines": f.lines,

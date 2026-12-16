@@ -277,9 +277,13 @@ Please read this before deploying it for a team.
 - **Secrets are redacted** before they reach the report or the database. Note
   that a finding still tells you a secret exists and where — treat the database
   and reports as sensitive.
-- **The dashboard never uses `innerHTML`.** File paths, code snippets and rule
-  messages all come from the repository being scanned; building the DOM with
-  `textContent` keeps a scanned repo from running script in your browser.
+- **The dashboard builds its DOM with `textContent`.** File paths, code snippets
+  and rule messages all come from the repository being scanned, so a scanned repo
+  must not be able to run script in your browser. The one exception is the code
+  viewer, which assigns highlight.js output to `innerHTML` — highlight.js escapes
+  `&`, `<` and `>` in the text it emits, and the language is chosen from a fixed
+  table rather than from the repository. Any failure there falls back to
+  `textContent`.
 - Nothing is sent anywhere. Semgrep telemetry is explicitly disabled.
 
 Found a vulnerability in OpenSAST itself? See [SECURITY.md](SECURITY.md).
