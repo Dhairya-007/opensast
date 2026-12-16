@@ -156,7 +156,25 @@
         <label class="chk"><input type="checkbox" id="f-acc"> Accepted</label>
       </div>
 
-      <div id="findings"></div>
+      <div class="workspace" id="workspace">
+        <div class="flist" id="findings"></div>
+
+        <aside class="codepane" id="codepane" hidden aria-label="Finding detail">
+          <div class="cp-head">
+            <div class="cp-sev" id="cp-sev"></div>
+            <h2 id="cp-title">Finding</h2>
+            <button type="button" class="cp-close" id="cp-close" aria-label="Close detail">&#10005;</button>
+          </div>
+
+          <div class="cp-meta" id="cp-meta"></div>
+          <div class="cp-detail" id="cp-detail"></div>
+
+          <div class="cp-code" id="cp-code">
+            <div class="cp-file" id="cp-file"></div>
+            <div class="code-scroll" id="code-scroll"><div class="code" id="code"></div></div>
+          </div>
+        </aside>
+      </div>
     </section>
 
   </main>
@@ -186,6 +204,7 @@
   </form>
 </dialog>
 
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
 <script src="/app.js"></script>
 </body>
 </html>

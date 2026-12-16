@@ -77,6 +77,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/scans/:id", get(get_scan).delete(delete_scan))
         .route("/api/scans/:id/findings", get(get_findings))
         .route("/api/scans/:id/logs", get(get_logs))
+        .route("/api/scans/:id/file", get(get_source))
         .route("/api/scans/:id/report.sarif", get(get_sarif))
         .route("/api/scans/:id/report.html", get(get_html))
         .route("/", get(index))
@@ -746,6 +747,39 @@ async fn get_findings(
         .collect();
 
     Ok(Json(json!({ "scan": scan, "findings": enriched })).into_response())
+}
+
+#[derive(Deserialize)]
+struct FileQuery {
+    path: String,
+}
+
+/// Serves a source file from the scanned tree so the viewer can show a finding
+/// in context. The path is resolved against the scan's own root and refused if
+/// it escapes it — see `source::resolve`.
+async fn get_source(
+    State(st): State<AppState>,
+    AxPath(id): AxPath<String>,
+    Query(q): Query<FileQuery>,
+) -> ApiResult<Response> {
+    let Some(scan) = st.store.scan(&id).await? else {
+        return Ok(not_found());
+    };
+    match crate::source::read(std::path::Path::new(&scan.path), &q.path) {
+        Ok(f) => Ok(Json(json!({
+            "path": f.path,
+            "lines": f.lines,
+            "truncated": f.truncated,
+        }))
+        .into_response()),
+        // A missing or unreadable file is an ordinary outcome here (the tree may
+        // have moved since the scan), not a server fault.
+        Err(e) => Ok((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("{e}") })),
+        )
+            .into_response()),
+    }
 }
 
 #[derive(Deserialize)]

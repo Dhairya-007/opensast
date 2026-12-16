@@ -50,6 +50,8 @@ const state = {
   poll: null,
   category: 'all',
   mode: 'url',
+  /** Fingerprint of the finding shown in the detail pane. */
+  selected: null,
 };
 
 async function api(path, options) {
@@ -686,9 +688,6 @@ function visibleFindings() {
   return f;
 }
 
-/** Which findings the viewer has expanded, so a refresh does not close them. */
-const openRows = new Set();
-
 /** Cheap identity for the rendered list: skip the rebuild when nothing moved. */
 function listSignature(list) {
   return `${state.scanId}|${list.length}|${list.map((f) => f.fingerprint).join(',')}`;
@@ -741,17 +740,14 @@ function renderFindings() {
 }
 
 function row(f) {
-  const d = el('details', `finding sev-${f.severity}${f.suppressed ? ' is-acc' : ''}`);
-  // Restore what the viewer had open before the last refresh.
-  d.open = openRows.has(f.fingerprint);
-  d.addEventListener('toggle', () => {
-    if (d.open) openRows.add(f.fingerprint);
-    else openRows.delete(f.fingerprint);
-  });
-  const sum = el('summary');
+  const d = el('div', `finding sev-${f.severity}${f.suppressed ? ' is-acc' : ''}` +
+    (state.selected === f.fingerprint ? ' is-sel' : ''));
+  d.dataset.fp = f.fingerprint;
 
-  sum.append(el('span', 'sev', f.severity));
-  sum.append(el('span', 'f-msg', f.title));
+  const b = el('button', 'f-row');
+  b.type = 'button';
+  b.append(el('span', 'sev', f.severity));
+  b.append(el('span', 'f-msg', f.title));
 
   const tags = el('div', 'f-tags');
   if (f.is_new && !f.suppressed) {
@@ -769,51 +765,170 @@ function row(f) {
     t.title = 'Matched .opensast-ignore; excluded from the quality gate';
     tags.append(t);
   }
-  sum.append(tags);
+  b.append(tags);
 
   const where = el('div', 'f-where');
   where.append(document.createTextNode(f.line > 0 ? `${f.file}:${f.line}` : f.file));
-  where.append(el('span', 'sep', '·'), document.createTextNode(f.engine));
-  where.append(el('span', 'sep', '·'), document.createTextNode(f.rule_id));
-  sum.append(where);
-  d.append(sum);
+  where.append(el('span', 'sep', '\u00b7'), document.createTextNode(f.engine));
+  where.append(el('span', 'sep', '\u00b7'), document.createTextNode(f.rule_id));
+  b.append(where);
 
-  const body = el('div', 'f-body');
+  b.addEventListener('click', () => select(f.fingerprint));
+  d.append(b);
+  return d;
+}
+
+/** Shows one finding in the detail pane, with its code. */
+async function select(fp) {
+  state.selected = fp;
+  const f = state.findings.find((x) => x.fingerprint === fp);
+  if (!f) return;
+
+  for (const n of document.querySelectorAll('.finding')) {
+    n.classList.toggle('is-sel', n.dataset.fp === fp);
+  }
+  $('workspace').classList.add('with-code');
+  $('codepane').hidden = false;
+
+  $('cp-sev').className = `cp-sev ${f.severity}`;
+  $('cp-sev').textContent = f.severity;
+  $('cp-title').textContent = f.title;
+
+  const meta = $('cp-meta');
+  meta.replaceChildren();
+  meta.append(el('span', null, f.engine));
+  meta.append(el('span', null, f.rule_id));
+  meta.append(el('span', null, f.category));
+  if (f.deep_link) {
+    const a = el('a', null, f.engine === 'sonar' ? 'Open in SonarQube \u2197' : 'Open in tool \u2197');
+    a.href = f.deep_link; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    meta.append(a);
+  }
+  if (f.reference) {
+    const a = el('a', null, 'Rule docs \u2197');
+    a.href = f.reference; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    meta.append(a);
+  }
+
+  const detail = $('cp-detail');
+  detail.replaceChildren();
   const desc = (f.description || '').trim();
-  if (desc && desc !== f.title.trim()) body.append(el('p', null, desc));
-  if (f.snippet?.trim()) body.append(el('pre', null, f.snippet));
+  if (desc && desc !== f.title.trim()) detail.append(el('p', null, desc));
   if (f.remediation) {
     const p = el('p', 'fix');
     p.append(el('strong', null, 'Fix. '), document.createTextNode(f.remediation));
-    body.append(p);
+    detail.append(p);
   }
   const tagsList = [...(f.cwe || []), ...(f.owasp || [])];
   if (tagsList.length) {
     const c = el('div', 'cwe');
     for (const t of tagsList) c.append(el('span', null, t));
-    body.append(c);
+    detail.append(c);
   }
-  if (f.deep_link) {
-    const p = el('p');
-    const a = el('a', 'f-open', f.engine === 'sonar' ? 'Open in SonarQube' : 'Open in the reporting tool');
-    a.href = f.deep_link;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-    p.append(a);
-    body.append(p);
+
+  await showCode(f);
+}
+
+// hljs ships many languages; map by extension so highlighting matches the file.
+const LANGS = {
+  py: 'python', js: 'javascript', mjs: 'javascript', cjs: 'javascript',
+  jsx: 'javascript', ts: 'typescript', tsx: 'typescript', java: 'java',
+  go: 'go', rb: 'ruby', php: 'php', cs: 'csharp', c: 'c', h: 'c',
+  cpp: 'cpp', cc: 'cpp', hpp: 'cpp', rs: 'rust', kt: 'kotlin',
+  swift: 'swift', scala: 'scala', sh: 'bash', bash: 'bash',
+  yml: 'yaml', yaml: 'yaml', json: 'json', xml: 'xml', html: 'xml',
+  css: 'css', sql: 'sql', tf: 'hcl', dockerfile: 'dockerfile', md: 'markdown',
+};
+
+function languageFor(path) {
+  const base = path.split('/').pop().toLowerCase();
+  if (base.startsWith('dockerfile')) return 'dockerfile';
+  const ext = base.includes('.') ? base.split('.').pop() : '';
+  return LANGS[ext] || null;
+}
+
+async function showCode(f) {
+  const box = $('cp-code');
+  const fileLabel = $('cp-file');
+  const code = $('code');
+
+  if (!f.file || f.line === 0) {
+    // Dependency findings point at a manifest, not a line; a viewer would be
+    // noise, so show the snippet the engine gave instead.
+    box.hidden = !f.snippet;
+    if (f.snippet) {
+      fileLabel.textContent = f.file || 'reported context';
+      code.replaceChildren();
+      renderLines(code, f.snippet.split('\n'), 0, 1, languageFor(f.file || ''));
+    }
+    return;
   }
-  if (f.reference) {
-    const p = el('p');
-    const a = el('a', null, 'Rule documentation');
-    a.href = f.reference;
-    a.target = '_blank';
-    a.rel = 'noopener noreferrer';
-    p.append(a);
-    body.append(p);
+
+  box.hidden = false;
+  fileLabel.textContent = `${f.file}:${f.line}`;
+  code.replaceChildren();
+  code.append(el('div', 'n', ''), el('div', 'l', 'Loading\u2026'));
+
+  let data;
+  try {
+    data = await api(`/api/scans/${encodeURIComponent(state.scanId)}/file?` +
+      new URLSearchParams({ path: f.file }));
+  } catch (e) {
+    code.replaceChildren();
+    // Falling back to the engine's snippet still shows the offending code.
+    if (f.snippet) {
+      fileLabel.textContent = `${f.file}:${f.line} \u2014 file unavailable, showing reported lines`;
+      renderLines(code, f.snippet.split('\n'), 0, Math.max(1, f.line - 2), languageFor(f.file));
+    } else {
+      code.append(el('div', 'n', ''), el('div', 'l', e.message));
+    }
+    return;
   }
-  if (!body.children.length) body.append(el('p', null, 'No further detail from this engine.'));
-  d.append(body);
-  return d;
+  if (state.selected !== f.fingerprint) return;
+
+  code.replaceChildren();
+  renderLines(code, data.lines, f.line, 1, languageFor(f.file), f.end_line || f.line);
+
+  // Put the offending line a little below the top of the viewport rather than
+  // flush against it, so its context is visible too.
+  const hit = code.querySelector('.hit-n');
+  if (hit) {
+    const scroller = $('code-scroll');
+    scroller.scrollTop = Math.max(0, hit.offsetTop - scroller.clientHeight / 3);
+  }
+}
+
+/**
+ * Renders numbered lines, marking the range a finding covers.
+ * Each line is highlighted on its own: a construct spanning lines loses some
+ * colour, but the grid can never be broken by an unclosed tag from hljs.
+ */
+function renderLines(into, lines, hitLine, firstNumber, lang, hitEnd) {
+  const end = hitEnd || hitLine;
+  const frag = document.createDocumentFragment();
+  lines.forEach((text, i) => {
+    const num = firstNumber + i;
+    const isHit = hitLine > 0 && num >= hitLine && num <= end;
+    const n = el('div', 'n' + (isHit ? ' hit-n' : ''), String(num));
+    const l = el('div', 'l' + (isHit ? ' hit-l' : ''));
+    let done = false;
+    if (lang && window.hljs) {
+      try {
+        l.innerHTML = window.hljs.highlight(text, { language: lang, ignoreIllegals: true }).value;
+        done = true;
+      } catch { /* unknown language: fall through to plain text */ }
+    }
+    if (!done) l.textContent = text;
+    frag.append(n, l);
+  });
+  into.append(frag);
+}
+
+function closeCode() {
+  state.selected = null;
+  $('codepane').hidden = true;
+  $('workspace').classList.remove('with-code');
+  for (const n of document.querySelectorAll('.finding')) n.classList.remove('is-sel');
 }
 
 function nothing(title, detail) {
@@ -849,6 +964,11 @@ $('q').addEventListener('input', () => {
 for (const id of ['f-new', 'f-acc']) {
   $(id).addEventListener('change', () => { $('findings').dataset.sig = ''; renderFindings(); });
 }
+
+$('cp-close').addEventListener('click', closeCode);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('codepane').hidden) closeCode();
+});
 
 (async function boot() {
   initTheme();

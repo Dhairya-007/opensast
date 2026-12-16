@@ -37,9 +37,12 @@ pub fn resolve(root: &Path, relative: &str) -> Result<PathBuf> {
         }
     }
 
-    let root = root
-        .canonicalize()
-        .with_context(|| format!("the scanned directory {} is no longer readable", root.display()))?;
+    let root = root.canonicalize().with_context(|| {
+        format!(
+            "the scanned directory {} is no longer readable",
+            root.display()
+        )
+    })?;
     let candidate = root.join(rel);
     let resolved = candidate
         .canonicalize()
@@ -93,8 +96,8 @@ pub fn read(root: &Path, relative: &str) -> Result<SourceFile> {
 mod tests {
     use super::*;
 
-    fn fixture() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("opensast-src-{}", std::process::id()));
+    fn fixture(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("opensast-src-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("app")).unwrap();
         std::fs::write(dir.join("app/views.py"), "one\ntwo\nthree\n").unwrap();
@@ -104,7 +107,7 @@ mod tests {
 
     #[test]
     fn reads_a_file_inside_the_root() {
-        let root = fixture();
+        let root = fixture("reads_a_file_inside_the_root");
         let f = read(&root, "app/views.py").unwrap();
         assert_eq!(f.lines, vec!["one", "two", "three"]);
         assert_eq!(f.path, "app/views.py");
@@ -113,7 +116,7 @@ mod tests {
 
     #[test]
     fn refuses_traversal_out_of_the_root() {
-        let root = fixture();
+        let root = fixture("refuses_traversal_out_of_the_root");
         for bad in [
             "../../../etc/passwd",
             "app/../../etc/passwd",
@@ -127,7 +130,7 @@ mod tests {
 
     #[test]
     fn refuses_a_symlink_pointing_outside() {
-        let root = fixture();
+        let root = fixture("refuses_a_symlink_pointing_outside");
         #[cfg(unix)]
         {
             // A path that is inside the root by name but resolves outside it is
@@ -143,7 +146,7 @@ mod tests {
 
     #[test]
     fn refuses_binary_files() {
-        let root = fixture();
+        let root = fixture("refuses_binary_files");
         let err = read(&root, "binary.dat").unwrap_err().to_string();
         assert!(err.contains("binary"), "got: {err}");
         let _ = std::fs::remove_dir_all(&root);
@@ -151,7 +154,7 @@ mod tests {
 
     #[test]
     fn missing_file_is_a_clear_error() {
-        let root = fixture();
+        let root = fixture("missing_file_is_a_clear_error");
         let err = read(&root, "app/nope.py").unwrap_err().to_string();
         assert!(err.contains("no such file"), "got: {err}");
         let _ = std::fs::remove_dir_all(&root);

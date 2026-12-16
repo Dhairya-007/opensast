@@ -28,6 +28,15 @@
   --sans: "IBM Plex Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
 
+  --hit:      #fdf0d2;
+  --syn-kw:   #8a2d8a;
+  --syn-str:  #1c6b4a;
+  --syn-num:  #a2512a;
+  --syn-com:  #7b8494;
+  --syn-fn:   #1b4fd8;
+  --syn-var:  #9a4a12;
+  --syn-type: #0f6b84;
+
   --bar: 52px;
   --rail: 272px;
 }
@@ -53,6 +62,14 @@
     --low:      #93a0b2;
     --info:     #7b8494;
     --ok:       #5fcf8e;
+    --hit:      #3a3115;
+    --syn-kw:   #d994e8;
+    --syn-str:  #80d6a8;
+    --syn-num:  #f0a877;
+    --syn-com:  #6b7585;
+    --syn-fn:   #7fa8ff;
+    --syn-var:  #e8b07a;
+    --syn-type: #6fc9d8;
   }
 }
 
@@ -75,6 +92,14 @@
   --low:      #93a0b2;
   --info:     #7b8494;
   --ok:       #5fcf8e;
+  --hit:      #3a3115;
+  --syn-kw:   #d994e8;
+  --syn-str:  #80d6a8;
+  --syn-num:  #f0a877;
+  --syn-com:  #6b7585;
+  --syn-fn:   #7fa8ff;
+  --syn-var:  #e8b07a;
+  --syn-type: #6fc9d8;
 }
 
 * { box-sizing: border-box; }
@@ -473,6 +498,115 @@ button, input { font: inherit; color: inherit; }
 
 .chk { display: flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; }
 
+/* ------------------------------------------------------- code workspace */
+
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
+.workspace.with-code { grid-template-columns: minmax(290px, 400px) minmax(0, 1fr); }
+@media (max-width: 1100px) {
+  .workspace.with-code { grid-template-columns: minmax(0, 1fr); }
+}
+
+.codepane {
+  border: 1px solid var(--line);
+  background: var(--surface);
+  position: sticky;
+  top: calc(var(--bar) + 14px);
+  max-height: calc(100vh - var(--bar) - 32px);
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+@media (max-width: 1100px) { .codepane { position: static; max-height: none; } }
+
+.cp-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 9px;
+  align-items: center;
+  padding: 11px 13px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.cp-sev {
+  font: 600 10.5px var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .03em;
+  padding: 2px 7px;
+  border-radius: 3px;
+  color: #fff;
+  white-space: nowrap;
+}
+.cp-sev.critical { background: var(--critical); }
+.cp-sev.high     { background: var(--high); }
+.cp-sev.medium   { background: var(--medium); }
+.cp-sev.low      { background: var(--low); }
+.cp-sev.info     { background: var(--info); }
+#cp-title { margin: 0; font-size: 14px; font-weight: 600; line-height: 1.35; }
+.cp-close {
+  background: none; border: 0; cursor: pointer; color: var(--ink-3);
+  font-size: 13px; padding: 2px 4px; line-height: 1;
+  transition: color .12s ease;
+}
+.cp-close:hover { color: var(--ink); }
+
+.cp-meta {
+  display: flex; flex-wrap: wrap; gap: 4px 14px;
+  padding: 8px 13px;
+  font: 400 11.5px/1.5 var(--mono);
+  color: var(--ink-3);
+  border-bottom: 1px solid var(--line-soft);
+}
+.cp-meta a { color: var(--accent); text-decoration: none; }
+.cp-meta a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+.cp-detail { padding: 11px 13px; display: grid; gap: 9px; }
+.cp-detail:empty { display: none; }
+.cp-detail p { margin: 0; font-size: 13px; color: var(--ink-2); }
+.cp-detail .fix { color: var(--ink); border-left: 2px solid var(--medium); padding-left: 9px; }
+.cp-detail .cwe { display: flex; gap: 5px; flex-wrap: wrap; }
+
+.cp-code { border-top: 1px solid var(--line-soft); min-height: 0; display: flex; flex-direction: column; }
+.cp-file {
+  padding: 7px 13px;
+  font: 500 11.5px var(--mono);
+  color: var(--ink-2);
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--line-soft);
+  word-break: break-all;
+}
+.code-scroll { overflow: auto; min-height: 0; max-height: 46vh; }
+@media (max-width: 1100px) { .code-scroll { max-height: 380px; } }
+
+.code {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  font: 400 12px/1.65 var(--mono);
+  tab-size: 4;
+}
+.code .n {
+  text-align: right;
+  padding: 0 10px 0 12px;
+  color: var(--ink-3);
+  opacity: .62;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.code .l { padding-right: 14px; white-space: pre; }
+.code .hit-n, .code .hit-l { background: var(--hit); }
+.code .hit-n { color: var(--ink); opacity: 1; font-weight: 600; box-shadow: inset 2px 0 0 var(--critical); }
+
+/* Syntax colours come from the page tokens, so highlighting matches the theme
+   instead of shipping a second stylesheet that only works in one of them. */
+.hljs-keyword, .hljs-built_in, .hljs-literal { color: var(--syn-kw); }
+.hljs-string, .hljs-regexp { color: var(--syn-str); }
+.hljs-number { color: var(--syn-num); }
+.hljs-comment, .hljs-quote { color: var(--syn-com); font-style: italic; }
+.hljs-title, .hljs-name, .hljs-function .hljs-title, .hljs-section { color: var(--syn-fn); }
+.hljs-attr, .hljs-attribute, .hljs-variable, .hljs-params, .hljs-property { color: var(--syn-var); }
+.hljs-type, .hljs-class .hljs-title, .hljs-meta { color: var(--syn-type); }
+.hljs-deletion { color: var(--critical); }
+.hljs-addition { color: var(--ok); }
+
 /* -------------------------------------------------------------- findings */
 
 .fgroup { margin-top: 18px; }
@@ -499,19 +633,25 @@ button, input { font: inherit; color: inherit; }
 .finding.is-acc { opacity: .58; }
 .finding.is-acc[open], .finding.is-acc:hover { opacity: 1; }
 
-.finding > summary {
+.finding.is-sel { border-left-width: 3px; background: var(--accent-wash); }
+.finding.is-sel .f-row { background: transparent; }
+
+.f-row {
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: 0;
+  font: inherit;
+  color: inherit;
   display: grid;
   grid-template-columns: 74px minmax(0, 1fr) auto;
   gap: 2px 12px;
   padding: 9px 12px;
   cursor: pointer;
-  list-style: none;
   align-items: baseline;
+  transition: background .12s ease;
 }
-.finding > summary::-webkit-details-marker { display: none; }
-.finding > summary { transition: background .12s ease; }
-.finding > summary:hover { background: var(--surface-2); }
-.finding[open] > summary { background: var(--surface-2); }
+.f-row:hover { background: var(--surface-2); }
 
 .sev {
   font-size: 11px;
