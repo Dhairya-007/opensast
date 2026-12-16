@@ -1,10 +1,3 @@
-// OpenSAST console.
-//
-// Everything rendered here originates in the repository being scanned — file
-// paths, rule messages, code snippets. The DOM is built with createElement and
-// textContent throughout; innerHTML would let a scanned repository run script in
-// the browser of whoever scanned it.
-
 const $ = (id) => document.getElementById(id);
 
 // Theme. Light is the default: the previous build followed the OS and gave
@@ -112,9 +105,8 @@ async function refreshAuth() {
     text.textContent = d.error ? 'SonarQube token rejected' : 'Not connected to SonarQube';
     $('btn-auth').textContent = 'Sign in';
     $('btn-signout').hidden = true;
-    $('plist-empty')?.replaceChildren(
-      document.createTextNode('Sign in to list projects.')
-    );
+    state.projects = [];
+    if (!$('page-projects').hidden) renderProjectsTable();
   }
 }
 
@@ -191,253 +183,591 @@ $('btn-signout').addEventListener('click', async () => {
   await refreshAuth();
 });
 
-// -------------------------------------------------------------- projects --
+
+// ---------------------------------------------------------------- charts --
+//
+// Severity is ordinal, not categorical: reordering it changes the meaning. So
+// the chart ramp is one hue stepped light to dark. The order is carried by
+// lightness, which survives every colour-vision deficiency; a hue-per-severity
+// palette does not (orange and amber collapse under deuteranopia). Every
+// segment is also labelled in the tooltip and the legend, so identity is never
+// colour alone.
+
+const SVGNS = 'http://www.w3.org/2000/svg';
+const sv = (tag, attrs = {}) => {
+  const n = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+  return n;
+};
+const sevColor = (k) => `var(--c-${k})`;
+
+/** Nice round upper bound, so gridlines land on readable numbers. */
+function niceMax(v) {
+  if (v <= 5) return 5;
+  const mag = 10 ** Math.floor(Math.log10(v));
+  for (const step of [1, 1.5, 2, 2.5, 3, 4, 5, 7.5, 10]) {
+    if (v <= step * mag) return step * mag;
+  }
+  return 10 * mag;
+}
+
+function showTip(html, ev) {
+  const tip = $('tip');
+  tip.replaceChildren(html);
+  tip.hidden = false;
+  const r = tip.getBoundingClientRect();
+  let x = ev.clientX + 14;
+  let y = ev.clientY - r.height / 2;
+  if (x + r.width > window.innerWidth - 8) x = ev.clientX - r.width - 14;
+  tip.style.left = `${Math.max(8, x)}px`;
+  tip.style.top = `${Math.max(8, Math.min(y, window.innerHeight - r.height - 8))}px`;
+}
+const hideTip = () => { $('tip').hidden = true; };
+
+function tipTable(title, rows, footer) {
+  const box = el('div');
+  box.append(el('h4', null, title));
+  const t = document.createElement('table');
+  for (const [label, value, color] of rows) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    if (color) {
+      const i = document.createElement('i');
+      i.style.background = color;
+      td.append(i);
+    }
+    td.append(document.createTextNode(label));
+    const tv = el('td', 'v', value);
+    tr.append(td, tv);
+    t.append(tr);
+  }
+  box.append(t);
+  if (footer) box.append(el('p', 'card-note', footer));
+  return box;
+}
+
+/**
+ * Stacked bars, one per scan. Discrete runs, not a continuous series, so bars
+ * rather than a line: there is nothing meaningful between two scans.
+ */
+function stackedScanChart(host, scans, onPick) {
+  host.replaceChildren();
+  if (!scans.length) {
+    host.append(el('p', 'chart-empty', 'No completed scans yet.'));
+    return;
+  }
+
+  const W = 760, H = 230;
+  const pad = { t: 16, r: 14, b: 34, l: 42 };
+  const plotW = W - pad.l - pad.r;
+  const plotH = H - pad.t - pad.b;
+  const max = niceMax(Math.max(1, ...scans.map((s) => totalOf(s.counts))));
+  const band = plotW / scans.length;
+  const barW = Math.max(7, Math.min(42, band * 0.62));
+
+  const svg = sv('svg', {
+    class: 'chart', viewBox: `0 0 ${W} ${H}`,
+    preserveAspectRatio: 'xMidYMid meet', role: 'img',
+    'aria-label': `Findings by severity across ${scans.length} scans`,
+  });
+
+  // Recessive grid, labelled so every line names a value the chart reaches.
+  for (let i = 0; i <= 4; i++) {
+    const v = (max / 4) * i;
+    const y = pad.t + plotH - (v / max) * plotH;
+    svg.append(sv('line', { class: 'grid-line', x1: pad.l, x2: W - pad.r, y1: y, y2: y }));
+    const t = sv('text', { class: 'axis-text', x: pad.l - 8, y: y + 3.5, 'text-anchor': 'end' });
+    t.textContent = String(Math.round(v));
+    svg.append(t);
+  }
+
+  scans.forEach((s, i) => {
+    const x = pad.l + band * i + (band - barW) / 2;
+    const total = totalOf(s.counts);
+    let y = pad.t + plotH;
+
+    // Drawn least-severe first so critical sits on top, where it is read.
+    for (const k of ['info', 'low', 'medium', 'high', 'critical']) {
+      const n = s.counts[k] || 0;
+      if (!n) continue;
+      const h = (n / max) * plotH;
+      // A 2px gap on the surface colour separates segments without a border.
+      const drawH = Math.max(1.5, h - 2);
+      y -= h;
+      svg.append(sv('rect', {
+        x, y: y + (h - drawH), width: barW, height: drawH,
+        rx: 2, fill: sevColor(k),
+      }));
+    }
+
+    if (total) {
+      const t = sv('text', {
+        class: 'bar-total', x: x + barW / 2,
+        y: y - 5, 'text-anchor': 'middle',
+      });
+      t.textContent = String(total);
+      svg.append(t);
+    }
+
+    const label = sv('text', {
+      class: 'axis-text', x: x + barW / 2,
+      y: H - pad.b + 14, 'text-anchor': 'middle',
+    });
+    label.textContent = shortDate(s.started_at);
+    svg.append(label);
+
+    // Hit target is the whole band, which is bigger than the bar.
+    const hit = sv('rect', {
+      class: 'bar-hit', x: pad.l + band * i, y: pad.t,
+      width: band, height: plotH, tabindex: 0,
+      role: 'button', 'aria-label': `${s.project}, ${total} findings`,
+    });
+    const outline = sv('rect', {
+      class: 'bar-outline', x: x - 2, y: pad.t, width: barW + 4, height: plotH, rx: 3,
+    });
+    const rows = ['critical', 'high', 'medium', 'low', 'info']
+      .filter((k) => s.counts[k])
+      .map((k) => [k, s.counts[k], sevColor(k)]);
+    const show = (ev) => showTip(
+      tipTable(`${s.project} · ${shortDate(s.started_at)}`,
+        rows.length ? rows : [['no findings', 0, null]],
+        s.status === 'error' ? 'Scan did not finish' : null),
+      ev);
+    hit.addEventListener('mousemove', show);
+    hit.addEventListener('mouseleave', hideTip);
+    hit.addEventListener('focus', (e) => show({ clientX: 0, clientY: 0, ...e }));
+    hit.addEventListener('blur', hideTip);
+    if (onPick) {
+      hit.addEventListener('click', () => { hideTip(); onPick(s); });
+      hit.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); hideTip(); onPick(s); }
+      });
+    }
+    svg.append(hit, outline);
+  });
+
+  host.append(svg);
+
+  const legend = el('div', 'legend');
+  for (const k of ['critical', 'high', 'medium', 'low', 'info']) {
+    const sp = el('span');
+    const i = document.createElement('i');
+    i.style.background = sevColor(k);
+    sp.append(i, document.createTextNode(k));
+    legend.append(sp);
+  }
+  host.append(legend);
+}
+
+/**
+ * Introduced versus resolved between consecutive scans, as a diverging bar on
+ * a shared baseline: new above, fixed below.
+ */
+function deltaChart(host, points) {
+  host.replaceChildren();
+  if (points.length < 1) {
+    host.append(el('p', 'chart-empty',
+      'Two scans of this project are needed before anything can be compared.'));
+    return;
+  }
+
+  const W = 760, H = 190;
+  const pad = { t: 18, r: 14, b: 30, l: 42 };
+  const plotW = W - pad.l - pad.r;
+  const plotH = H - pad.t - pad.b;
+  const max = niceMax(Math.max(1, ...points.map((p) => Math.max(p.added, p.fixed))));
+  const mid = pad.t + plotH / 2;
+  const half = plotH / 2;
+  const band = plotW / points.length;
+  const barW = Math.max(6, Math.min(26, band * 0.3));
+
+  const svg = sv('svg', {
+    class: 'chart', viewBox: `0 0 ${W} ${H}`,
+    preserveAspectRatio: 'xMidYMid meet', role: 'img',
+    'aria-label': 'Findings introduced and resolved between consecutive scans',
+  });
+
+  svg.append(sv('line', { class: 'grid-line', x1: pad.l, x2: W - pad.r, y1: mid, y2: mid }));
+  for (const [label, y] of [[max, pad.t], [max, pad.t + plotH]]) {
+    const t = sv('text', { class: 'axis-text', x: pad.l - 8, y: y + 3.5, 'text-anchor': 'end' });
+    t.textContent = String(label);
+    svg.append(t);
+  }
+
+  points.forEach((p, i) => {
+    const cx = pad.l + band * i + band / 2;
+    const ah = (p.added / max) * half;
+    const fh = (p.fixed / max) * half;
+
+    if (p.added) {
+      svg.append(sv('rect', {
+        x: cx - barW - 1, y: mid - ah, width: barW,
+        height: Math.max(1.5, ah - 1), rx: 2, fill: 'var(--c-high)',
+      }));
+    }
+    if (p.fixed) {
+      svg.append(sv('rect', {
+        x: cx + 1, y: mid + 1, width: barW,
+        height: Math.max(1.5, fh - 1), rx: 2, fill: 'var(--ok)',
+      }));
+    }
+
+    const label = sv('text', {
+      class: 'axis-text', x: cx, y: H - pad.b + 16, 'text-anchor': 'middle',
+    });
+    label.textContent = shortDate(p.at);
+    svg.append(label);
+
+    const hit = sv('rect', {
+      class: 'bar-hit', x: pad.l + band * i, y: pad.t, width: band, height: plotH,
+    });
+    hit.addEventListener('mousemove', (ev) => showTip(
+      tipTable(shortDate(p.at), [
+        ['introduced', p.added, 'var(--c-high)'],
+        ['resolved', p.fixed, 'var(--ok)'],
+      ]), ev));
+    hit.addEventListener('mouseleave', hideTip);
+    svg.append(hit);
+  });
+
+  host.append(svg);
+
+  const legend = el('div', 'legend');
+  for (const [label, color] of [['introduced', 'var(--c-high)'], ['resolved', 'var(--ok)']]) {
+    const sp = el('span');
+    const i = document.createElement('i');
+    i.style.background = color;
+    sp.append(i, document.createTextNode(label));
+    legend.append(sp);
+  }
+  host.append(legend);
+}
+
+function shortDate(iso) {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+// ----------------------------------------------------------- data loads --
 
 async function refreshProjects() {
   try {
     state.projects = (await api('/api/projects')).projects || [];
   } catch {
+    // Not signed in, or SonarQube is down: the projects view says so.
     state.projects = [];
   }
-  renderProjects();
+  if (!$('page-projects').hidden) renderProjectsTable();
+  if (!$('page-overview').hidden) renderOverview();
 }
-
-function renderProjects() {
-  const list = $('plist');
-  list.replaceChildren();
-
-  if (!state.projects.length) {
-    const li = el('li', 'side-empty',
-      state.signedIn ? 'No projects in SonarQube yet.' : 'Sign in to list projects.');
-    li.id = 'plist-empty';
-    list.append(li);
-    return;
-  }
-
-  for (const p of state.projects) {
-    const li = el('li');
-    const b = el('button', 'prow');
-    b.type = 'button';
-    if (state.projectKey === p.key) b.setAttribute('aria-current', 'true');
-
-    const top = el('div', 'prow-top');
-    top.append(el('span', 'prow-name', p.name));
-    const crit = p.last_opensast_scan?.counts?.critical || 0;
-    if (crit) top.append(el('span', 'crit-tag', `${crit} critical`));
-    b.append(top);
-
-    const meta = el('div', 'prow-meta');
-    meta.append(el('span', null, ago(p.last_analysis)));
-    if (!p.scannable) {
-      meta.append(el('span', 'dash', '·'));
-      meta.append(el('span', 'unbound', 'no folder set'));
-    }
-    b.append(meta);
-
-    b.addEventListener('click', () => selectProject(p.key));
-    li.append(b);
-    list.append(li);
-  }
-}
-
-async function selectProject(key) {
-  state.projectKey = key;
-  renderProjects();
-  const p = state.projects.find((x) => x.key === key);
-  if (!p) return;
-
-  if (p.last_opensast_scan) {
-    await showScan(p.last_opensast_scan.id);
-    return;
-  }
-
-  // Nothing scanned yet: say what is missing and let them fix it here.
-  showPane('result');
-  state.scanId = null;
-  state.scan = null;
-  $('r-title').textContent = p.name;
-  $('r-sub').textContent = p.path || 'no source folder set';
-  $('verdict').hidden = true;
-  $('logbox').hidden = true;
-  $('toolbar').hidden = true;
-  renderSonarStrip(p);
-  $('btn-rescan').disabled = !p.scannable;
-
-  const box = el('div', 'nothing');
-  box.append(el('strong', null, 'Not scanned by OpenSAST yet'));
-  if (p.scannable) {
-    box.append(document.createTextNode('Press Rescan to analyze it with all four engines.'));
-  } else {
-    box.append(document.createTextNode(
-      'SonarQube stores analysis results, not source code, so OpenSAST needs to be told where this project lives.'
-    ));
-    const form = el('form', 'row-btns');
-    form.style.cssText = 'justify-content:center;margin-top:14px';
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.placeholder = '~/code/' + p.key;
-    input.autocomplete = 'off';
-    input.spellcheck = false;
-    input.style.cssText =
-      'padding:6px 9px;border:1px solid var(--line);border-radius:5px;background:var(--surface);min-width:240px';
-    const go = el('button', 'btn', 'Set folder');
-    go.type = 'submit';
-    const msg = el('p', 'err');
-    msg.hidden = true;
-    form.append(input, go);
-    form.addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      go.disabled = true;
-      try {
-        await api(`/api/projects/${encodeURIComponent(p.key)}/path`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ path: input.value }),
-        });
-        await refreshProjects();
-        await selectProject(p.key);
-      } catch (e) {
-        msg.textContent = e.message;
-        msg.hidden = false;
-      } finally {
-        go.disabled = false;
-      }
-    });
-    box.append(form, msg);
-  }
-  $('findings').replaceChildren(box);
-}
-
-$('btn-rescan').addEventListener('click', async () => {
-  const key = state.projectKey || state.scan?.project;
-  if (!key) return;
-  const b = $('btn-rescan');
-  b.disabled = true;
-  b.textContent = 'Starting…';
-  try {
-    const d = await api(`/api/projects/${encodeURIComponent(key)}/scan`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({}),
-    });
-    await refreshScans();
-    await showScan(d.id);
-  } catch (e) {
-    alert(e.message);
-  } finally {
-    b.disabled = false;
-    b.textContent = 'Rescan';
-  }
-});
-
-// ------------------------------------------------------------ add codebase
-
-$('btn-add').addEventListener('click', () => {
-  const f = $('add-form');
-  f.hidden = !f.hidden;
-  if (!f.hidden) $('in-url').focus();
-});
-$('btn-add-cancel').addEventListener('click', () => { $('add-form').hidden = true; });
-
-for (const b of document.querySelectorAll('.seg-btn')) {
-  b.addEventListener('click', () => {
-    state.mode = b.dataset.mode;
-    for (const o of document.querySelectorAll('.seg-btn')) o.classList.toggle('is-on', o === b);
-    $('fld-url').hidden = state.mode !== 'url';
-    $('fld-path').hidden = state.mode !== 'path';
-  });
-}
-
-$('add-form').addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const err = $('add-err');
-  const btn = $('btn-add-go');
-  err.hidden = true;
-  btn.disabled = true;
-  btn.textContent = 'Starting…';
-  try {
-    const payload = { scan: true };
-    if (state.mode === 'url') payload.url = $('in-url').value.trim();
-    else payload.path = $('in-path').value.trim();
-    const name = $('in-project').value.trim();
-    if (name) payload.project = name;
-
-    const d = await api('/api/codebases', {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    $('add-form').hidden = true;
-    $('in-url').value = '';
-    $('in-path').value = '';
-    $('in-project').value = '';
-    await refreshScans();
-    if (d.scan_id) await showScan(d.scan_id);
-    refreshProjects();
-  } catch (e) {
-    err.textContent = e.message;
-    err.hidden = false;
-  } finally {
-    btn.disabled = false;
-    btn.textContent = 'Add and scan';
-  }
-});
-
-// ----------------------------------------------------------------- scans --
 
 async function refreshScans() {
   try {
-    state.scans = (await api('/api/scans?limit=40')).scans || [];
+    state.scans = (await api('/api/scans?limit=60')).scans || [];
   } catch {
     state.scans = [];
   }
-  renderScans();
+  if (!$('page-scans').hidden) renderScansTable();
+  if (!$('page-overview').hidden) renderOverview();
 }
 
-function renderScans() {
-  const list = $('slist');
-  list.replaceChildren();
-  if (!state.scans.length) {
-    list.append(el('li', 'side-empty', 'No scans yet.'));
-    return;
+// ---------------------------------------------------------------- router --
+
+const VIEWS = ['overview', 'projects', 'scans', 'project', 'add', 'welcome'];
+
+function showPage(name) {
+  for (const v of VIEWS) {
+    const node = $(`page-${v}`);
+    if (node) node.hidden = v !== name;
   }
+  for (const item of document.querySelectorAll('.rail-item[data-view]')) {
+    item.classList.toggle('is-on', item.dataset.view === name);
+  }
+  hideTip();
+}
+
+function go(hash) {
+  if (location.hash === hash) route();
+  else location.hash = hash;
+}
+
+async function route() {
+  const h = location.hash.replace(/^#\/?/, '');
+  const [what, arg] = h.split('/');
+
+  if (what === 'add') { showPage('add'); return; }
+  if (what === 'projects') { showPage('projects'); renderProjectsTable(); return; }
+  if (what === 'scans') { showPage('scans'); renderScansTable(); return; }
+  if (what === 'project' && arg) { await openProject(decodeURIComponent(arg)); return; }
+  if (what === 'scan' && arg) { await openScan(decodeURIComponent(arg)); return; }
+
+  // Default: the overview, unless there is nothing to show yet.
+  if (!state.scans.length && !state.projects.length) { showPage('welcome'); return; }
+  showPage('overview');
+  renderOverview();
+}
+
+window.addEventListener('hashchange', route);
+
+// -------------------------------------------------------------- overview --
+
+function renderOverview() {
+  const scans = state.scans.filter((s) => s.status === 'passed' || s.status === 'failed');
+  const latestByProject = new Map();
   for (const s of state.scans) {
-    const li = el('li');
-    const b = el('button', 'prow');
-    b.type = 'button';
-    if (state.scanId === s.id) b.setAttribute('aria-current', 'true');
-
-    const top = el('div', 'prow-top');
-    top.append(el('span', 'prow-name', s.project));
-    if (s.counts.critical) top.append(el('span', 'crit-tag', `${s.counts.critical} critical`));
-    b.append(top);
-
-    const meta = el('div', 'prow-meta');
-    const running = s.status === 'running' || s.status === 'queued';
-    meta.append(el('span', null, running ? 'running…' : `${totalOf(s.counts)} findings`));
-    meta.append(el('span', 'dash', '·'));
-    meta.append(el('span', null, ago(s.started_at)));
-    b.append(meta);
-
-    b.addEventListener('click', () => showScan(s.id));
-    li.append(b);
-    list.append(li);
+    if (s.status !== 'passed' && s.status !== 'failed') continue;
+    if (!latestByProject.has(s.project)) latestByProject.set(s.project, s);
   }
+  const latest = [...latestByProject.values()];
+
+  const sum = (k) => latest.reduce((n, s) => n + (s.counts[k] || 0), 0);
+  const crit = sum('critical');
+  const high = sum('high');
+  const all = latest.reduce((n, s) => n + totalOf(s.counts), 0);
+
+  $('ov-lede').textContent = latest.length
+    ? `Current state across ${latest.length} project${latest.length === 1 ? '' : 's'}, from the most recent scan of each.`
+    : 'No completed scans yet.';
+
+  const tiles = $('ov-tiles');
+  tiles.replaceChildren();
+  const tile = (num, label, sub, cls) => {
+    const t = el('div', `tile${cls ? ' ' + cls : ''}`);
+    t.append(el('div', 't-num', num), el('div', 't-lab', label));
+    if (sub) t.append(el('div', 't-sub', sub));
+    return t;
+  };
+  tiles.append(
+    tile(crit, 'Critical', 'across all projects', crit ? 'crit' : 'good'),
+    tile(high, 'High', 'across all projects', high ? '' : 'muted'),
+    tile(all, 'Total findings', `${latest.length} project${latest.length === 1 ? '' : 's'}`),
+    tile(scans.length, 'Scans run', 'all time', 'muted'),
+  );
+
+  // Oldest first: a trend reads left to right.
+  stackedScanChart($('ov-chart'), [...scans].reverse().slice(-24), (s) => go(`#/scan/${s.id}`));
+
+  const tbl = $('ov-table');
+  tbl.replaceChildren();
+  const head = document.createElement('thead');
+  head.append(trow(['Project', 'Critical', 'High', 'Medium', 'Total', 'Last scan'], true));
+  tbl.append(head);
+  const body = document.createElement('tbody');
+  latest.sort((a, b) =>
+    (b.counts.critical - a.counts.critical) ||
+    (b.counts.high - a.counts.high) ||
+    (totalOf(b.counts) - totalOf(a.counts)));
+  for (const s of latest) {
+    const tr = trow([
+      s.project,
+      s.counts.critical || '—',
+      s.counts.high || '—',
+      s.counts.medium || '—',
+      totalOf(s.counts),
+      ago(s.started_at),
+    ]);
+    tr.cells[0].className = 'name';
+    for (let i = 1; i <= 4; i++) tr.cells[i].className = 'num';
+    if (s.counts.critical) tr.cells[1].className = 'num pill-crit';
+    tr.cells[5].className = 'dim';
+    tr.addEventListener('click', () => go(`#/project/${encodeURIComponent(s.project)}`));
+    body.append(tr);
+  }
+  tbl.append(body);
 }
 
-function showPane(which) {
-  $('pane-welcome').hidden = which !== 'welcome';
-  $('pane-result').hidden = which !== 'result';
+function trow(cells, isHead) {
+  const tr = document.createElement('tr');
+  for (const c of cells) {
+    const cell = document.createElement(isHead ? 'th' : 'td');
+    cell.textContent = String(c);
+    tr.append(cell);
+  }
+  return tr;
 }
 
-async function showScan(id) {
+// -------------------------------------------------------------- projects --
+
+function renderProjectsTable() {
+  $('pr-lede').textContent = state.signedIn
+    ? `${state.projects.length} project${state.projects.length === 1 ? '' : 's'} in SonarQube at ${state.sonarUrl}.`
+    : 'Connect SonarQube to list its projects here. Codebases you add are listed under Scans.';
+
+  const tbl = $('pr-table');
+  tbl.replaceChildren();
+  const head = document.createElement('thead');
+  head.append(trow(['Project', 'Sonar gate', 'Sonar issues', 'OpenSAST', 'Critical', 'Source folder', 'Last analysis'], true));
+  tbl.append(head);
+  const body = document.createElement('tbody');
+
+  for (const p of state.projects) {
+    const s = p.last_opensast_scan;
+    const tr = trow([
+      p.name,
+      p.sonar_gate === 'OK' ? 'Passed' : (p.sonar_gate || '—'),
+      p.measures?.violations ?? '—',
+      s ? totalOf(s.counts) : '—',
+      s?.counts?.critical || '—',
+      p.path ? p.path.split('/').slice(-2).join('/') : 'not set',
+      ago(p.last_analysis),
+    ]);
+    tr.cells[0].className = 'name';
+    for (let i = 2; i <= 4; i++) tr.cells[i].className = 'num';
+    if (s?.counts?.critical) tr.cells[4].className = 'num pill-crit';
+    tr.cells[5].className = p.path ? 'dim' : 'dim';
+    tr.cells[5].title = p.path || 'SonarQube does not store source, so OpenSAST needs the folder before it can scan';
+    tr.cells[6].className = 'dim';
+    tr.addEventListener('click', () => go(`#/project/${encodeURIComponent(p.key)}`));
+    body.append(tr);
+  }
+  if (!state.projects.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7;
+    td.className = 'dim';
+    td.textContent = state.signedIn ? 'No projects in SonarQube yet.' : 'Not connected to SonarQube.';
+    tr.append(td);
+    body.append(tr);
+  }
+  tbl.append(body);
+}
+
+// ----------------------------------------------------------------- scans --
+
+function renderScansTable() {
+  const tbl = $('sc-table');
+  tbl.replaceChildren();
+  const head = document.createElement('thead');
+  head.append(trow(['Project', 'Status', 'Critical', 'High', 'Total', 'Engines', 'When'], true));
+  tbl.append(head);
+  const body = document.createElement('tbody');
+  for (const s of state.scans) {
+    const running = s.status === 'running' || s.status === 'queued';
+    const tr = trow([
+      s.project,
+      running ? 'running' : s.status,
+      s.counts.critical || '—',
+      s.counts.high || '—',
+      running ? '—' : totalOf(s.counts),
+      s.engines.join(', '),
+      ago(s.started_at),
+    ]);
+    tr.cells[0].className = 'name';
+    for (let i = 2; i <= 4; i++) tr.cells[i].className = 'num';
+    if (s.counts.critical) tr.cells[2].className = 'num pill-crit';
+    tr.cells[5].className = 'dim';
+    tr.cells[6].className = 'dim';
+    tr.addEventListener('click', () => go(`#/scan/${s.id}`));
+    body.append(tr);
+  }
+  if (!state.scans.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 7; td.className = 'dim'; td.textContent = 'No scans yet.';
+    tr.append(td); body.append(tr);
+  }
+  tbl.append(body);
+}
+
+// --------------------------------------------------------------- project --
+
+let currentTab = 'findings';
+
+for (const t of document.querySelectorAll('.tab')) {
+  t.addEventListener('click', () => setTab(t.dataset.tab));
+}
+
+function setTab(name) {
+  currentTab = name;
+  for (const t of document.querySelectorAll('.tab')) {
+    t.classList.toggle('is-on', t.dataset.tab === name);
+    t.setAttribute('aria-selected', String(t.dataset.tab === name));
+  }
+  for (const n of ['findings', 'trends', 'sonar']) {
+    $(`tab-${n}`).hidden = n !== name;
+  }
+  if (name === 'trends') loadTrend();
+  hideTip();
+}
+
+/** Opens a project: its newest scan, plus SonarQube's view of it. */
+async function openProject(key) {
+  state.projectKey = key;
+  showPage('project');
+
+  const p = state.projects.find((x) => x.key === key || x.name === key);
+  const newest = state.scans.find((s) => s.project === key);
+
+  $('p-title').textContent = p?.name || key;
+  $('btn-rescan').disabled = !(p?.scannable) && !newest;
+  renderSonarPanel(p);
+
+  if (newest) {
+    await openScan(newest.id, true);
+  } else {
+    state.scanId = null;
+    state.scan = null;
+    state.findings = [];
+    $('p-sub').textContent = p?.path || 'no source folder set';
+    $('verdict').hidden = true;
+    $('toolbar').hidden = true;
+    $('findings').dataset.sig = '';
+    $('findings').replaceChildren(needsFolder(p));
+  }
+  setTab(currentTab === 'sonar' && !p ? 'findings' : currentTab);
+}
+
+function needsFolder(p) {
+  const box = el('div', 'nothing');
+  box.append(el('strong', null, 'Not scanned by OpenSAST yet'));
+  if (p?.scannable) {
+    box.append(document.createTextNode('Press Rescan to analyze it with every engine.'));
+    return box;
+  }
+  box.append(document.createTextNode(
+    'SonarQube stores analysis results, not source code, so OpenSAST needs to be told where this project lives.'));
+  const form = el('form', 'row-btns');
+  form.style.cssText = 'justify-content:center;margin-top:14px';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.placeholder = `~/code/${p?.key || 'project'}`;
+  input.autocomplete = 'off';
+  input.spellcheck = false;
+  input.style.cssText = 'padding:6px 9px;border:1px solid var(--line);border-radius:5px;background:var(--surface);min-width:240px';
+  const go2 = el('button', 'btn', 'Set folder');
+  go2.type = 'submit';
+  const msg = el('p', 'err'); msg.hidden = true;
+  form.append(input, go2);
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    go2.disabled = true;
+    try {
+      await api(`/api/projects/${encodeURIComponent(p.key)}/path`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: input.value }),
+      });
+      await refreshProjects();
+      await openProject(p.key);
+    } catch (e) {
+      msg.textContent = e.message; msg.hidden = false;
+    } finally { go2.disabled = false; }
+  });
+  box.append(form, msg);
+  return box;
+}
+
+async function openScan(id, keepPage) {
   if (state.scanId !== id) {
     state.scanId = id;
     state.logCursor = 0;
+    state.selected = null;
     $('log').textContent = '';
+    $('findings').dataset.sig = '';
+    closeCode();
   }
-  showPane('result');
-  renderScans();
+  if (!keepPage) showPage('project');
   await refreshResult();
 }
 
@@ -447,9 +777,6 @@ async function refreshResult() {
 
   let d;
   try {
-    // No filter parameters: the full set is fetched once and every filter is
-    // applied in the browser, so typing is instant instead of a round trip per
-    // keystroke.
     d = await api(`/api/scans/${encodeURIComponent(id)}/findings`);
   } catch (e) {
     $('findings').replaceChildren(nothing('Could not load findings', e.message));
@@ -460,15 +787,16 @@ async function refreshResult() {
   state.scan = d.scan;
   state.findings = d.findings || [];
   const s = d.scan;
+  state.projectKey = s.project;
 
-  $('r-title').textContent = s.project;
-  $('r-sub').textContent = s.path;
+  $('p-title').textContent = s.project;
+  $('p-sub').textContent = s.path;
   $('dl-html').href = `/api/scans/${encodeURIComponent(id)}/report.html`;
   $('dl-sarif').href = `/api/scans/${encodeURIComponent(id)}/report.sarif`;
 
-  const proj = state.projects.find((p) => p.key === s.project);
-  $('btn-rescan').disabled = !proj?.scannable;
-  renderSonarStrip(proj);
+  const p = state.projects.find((x) => x.key === s.project || x.name === s.project);
+  $('btn-rescan').disabled = !p?.scannable;
+  renderSonarPanel(p);
 
   const running = s.status === 'running' || s.status === 'queued';
   renderVerdict(s, running);
@@ -480,8 +808,7 @@ async function refreshResult() {
   $('logbox').hidden = !running && state.logCursor === 0;
   if (!running) {
     $('log-title').replaceChildren(document.createTextNode(
-      s.status === 'error' ? 'Scan log — did not finish' : 'Scan log'
-    ));
+      s.status === 'error' ? 'Scan log — did not finish' : 'Scan log'));
   }
 
   clearInterval(state.poll);
@@ -495,9 +822,6 @@ function renderVerdict(s, running) {
   v.hidden = false;
   const c = s.counts;
   const total = totalOf(c);
-
-  // Lead with the worst level that actually has findings: that is the number
-  // someone has to act on.
   const worst = SEVS.find((k) => c[k] > 0);
   v.className = 'verdict ' + (worst ? `sev-${worst}` : 'sev-clean');
 
@@ -518,8 +842,7 @@ function renderVerdict(s, running) {
   for (const k of SEVS) {
     if (worst && k === worst) continue;
     const wrap = el('div');
-    const dd = el('dd', c[k] ? null : 'zero', c[k] || 0);
-    wrap.append(dd, el('dt', null, k));
+    wrap.append(el('dd', c[k] ? null : 'zero', c[k] || 0), el('dt', null, k));
     rest.append(wrap);
   }
 
@@ -534,6 +857,72 @@ function renderVerdict(s, running) {
   }
   bar.hidden = total === 0;
 }
+
+$('btn-rescan').addEventListener('click', async () => {
+  const key = state.projectKey || state.scan?.project;
+  if (!key) return;
+  const b = $('btn-rescan');
+  b.disabled = true; b.textContent = 'Starting…';
+  try {
+    const d = await api(`/api/projects/${encodeURIComponent(key)}/scan`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({}),
+    });
+    await refreshScans();
+    setTab('findings');
+    await openScan(d.id);
+  } catch (e) {
+    alert(e.message);
+  } finally { b.disabled = false; b.textContent = 'Rescan'; }
+});
+
+// ---------------------------------------------------------------- trends --
+
+async function loadTrend() {
+  const key = state.projectKey;
+  if (!key) return;
+  let points = [];
+  try {
+    points = (await api(`/api/projects/${encodeURIComponent(key)}/trend`)).points || [];
+  } catch { /* shown as the empty state below */ }
+
+  const tiles = $('tr-tiles');
+  tiles.replaceChildren();
+  const first = points[0];
+  const last = points[points.length - 1];
+  const prev = points.length > 1 ? points[points.length - 2] : null;
+
+  const tile = (num, label, sub, cls) => {
+    const t = el('div', `tile${cls ? ' ' + cls : ''}`);
+    t.append(el('div', 't-num', num), el('div', 't-lab', label));
+    if (sub) t.append(el('div', 't-sub', sub));
+    return t;
+  };
+
+  if (last) {
+    const delta = prev ? totalOf(last.counts) - totalOf(prev.counts) : 0;
+    tiles.append(
+      tile(totalOf(last.counts), 'Findings now', `latest scan · ${ago(last.started_at)}`),
+      tile(last.counts.critical || 0, 'Critical now', 'latest scan', last.counts.critical ? 'crit' : 'good'),
+      tile(prev ? (delta > 0 ? `+${delta}` : String(delta)) : '—', 'Change', prev ? 'since the previous scan' : 'needs two scans',
+        !prev ? 'muted' : (delta > 0 ? 'crit' : (delta < 0 ? 'good' : 'muted'))),
+      tile(prev ? last.fixed : '—', 'Resolved', prev ? 'since the previous scan' : 'needs two scans',
+        prev && last.fixed ? 'good' : 'muted'),
+      tile(points.length, 'Scans', first ? `first ${ago(first.started_at)}` : '', 'muted'),
+    );
+  } else {
+    tiles.append(tile('—', 'No completed scans', 'run a scan to start a history', 'muted'));
+  }
+
+  stackedScanChart($('tr-chart'), points.map((p) => ({
+    counts: p.counts, started_at: p.started_at, project: state.projectKey, status: p.status, id: p.id,
+  })), (s) => { setTab('findings'); go(`#/scan/${s.id}`); });
+
+  deltaChart($('tr-delta'), points.slice(1).map((p) => ({
+    at: p.started_at, added: p.added, fixed: p.fixed,
+  })));
+}
+
+// ---------------------------------------------------------- sonar panel --
 
 // SonarQube grades A-E as 1.0-5.0.
 const GRADES = ['A', 'B', 'C', 'D', 'E'];
@@ -565,10 +954,10 @@ function debt(minutes) {
   return `${Math.round(n / 480)}d`;
 }
 
-function renderSonarStrip(p) {
-  const panel = $('sonar-panel');
-  if (!p) { panel.hidden = true; return; }
-  panel.hidden = false;
+function renderSonarPanel(p) {
+  const tab = document.querySelector('.tab[data-tab="sonar"]');
+  if (tab) tab.hidden = !p;
+  if (!p) return;
 
   const link = $('sp-link');
   if (p.dashboard_url) {
@@ -952,29 +1341,27 @@ async function pumpLog(id) {
   } catch { /* the log is a nicety; never blank the findings over it */ }
 }
 
+
 // ------------------------------------------------------------------ boot --
 
 let qTimer = null;
 $('q').addEventListener('input', () => {
   clearTimeout(qTimer);
-  // Short coalescing window only, and no network: this filters what is already
-  // loaded.
   qTimer = setTimeout(renderFindings, 60);
 });
 for (const id of ['f-new', 'f-acc']) {
   $(id).addEventListener('change', () => { $('findings').dataset.sig = ''; renderFindings(); });
 }
-
 $('cp-close').addEventListener('click', closeCode);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('codepane').hidden) closeCode();
 });
+$('btn-welcome-add').addEventListener('click', () => go('#/add'));
 
 (async function boot() {
   initTheme();
+  setTab('findings');
   await Promise.all([refreshAuth(), refreshImages(), refreshScans()]);
-  // Open on the most recent scan so the console is never an empty shell.
-  if (state.scans.length) await showScan(state.scans[0].id);
-  else showPane('welcome');
+  await route();
   setInterval(refreshImages, 30000);
 })();

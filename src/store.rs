@@ -7,6 +7,17 @@ use tokio::sync::Mutex;
 
 use crate::model::{Category, Counts, EngineId, Finding, Scan, ScanStatus, Severity};
 
+/// One scan in a project's history, with its change from the scan before.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TrendPoint {
+    pub id: String,
+    pub started_at: String,
+    pub status: String,
+    pub counts: Counts,
+    pub added: u32,
+    pub fixed: u32,
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -309,6 +320,70 @@ impl Store {
             Some(id) => self.scan(&id).await,
             None => Ok(None),
         }
+    }
+
+    /// Every finished scan of a project, oldest first, with how many findings
+    /// each one introduced and resolved relative to the scan before it.
+    ///
+    /// Computed by fingerprint in SQL rather than in the browser: comparing two
+    /// scans otherwise means shipping every finding of every scan to the client
+    /// just to diff them.
+    pub async fn trend(&self, project: &str) -> Result<Vec<TrendPoint>> {
+        let c = self.conn.lock().await;
+
+        let mut stmt = c.prepare(
+            "SELECT id, started_at, status FROM scans
+             WHERE project=?1 AND status IN ('passed','failed')
+             ORDER BY started_at ASC, rowid ASC",
+        )?;
+        let scans = stmt
+            .query_map(params![project], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        let mut out: Vec<TrendPoint> = Vec::with_capacity(scans.len());
+        let mut previous: Option<String> = None;
+
+        for (id, started_at, status) in scans {
+            let counts = counts_inner(&c, &id)?;
+            let (added, fixed) = match &previous {
+                None => (counts.total(), 0),
+                Some(prev) => {
+                    let added: u32 = c.query_row(
+                        "SELECT COUNT(*) FROM findings f
+                         WHERE f.scan_id=?1 AND f.suppressed=0
+                           AND NOT EXISTS (SELECT 1 FROM findings g
+                                           WHERE g.scan_id=?2 AND g.fingerprint=f.fingerprint)",
+                        params![id, prev],
+                        |r| r.get(0),
+                    )?;
+                    let fixed: u32 = c.query_row(
+                        "SELECT COUNT(*) FROM findings f
+                         WHERE f.scan_id=?2 AND f.suppressed=0
+                           AND NOT EXISTS (SELECT 1 FROM findings g
+                                           WHERE g.scan_id=?1 AND g.fingerprint=f.fingerprint)",
+                        params![id, prev],
+                        |r| r.get(0),
+                    )?;
+                    (added, fixed)
+                }
+            };
+            previous = Some(id.clone());
+            out.push(TrendPoint {
+                id,
+                started_at,
+                status,
+                counts,
+                added,
+                fixed,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn delete_scan(&self, id: &str) -> Result<()> {

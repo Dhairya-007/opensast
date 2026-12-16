@@ -71,6 +71,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/projects", get(list_projects))
         .route("/api/projects/:key/path", post(set_project_path))
         .route("/api/projects/:key/scan", post(scan_project))
+        .route("/api/projects/:key/trend", get(project_trend))
         .route("/api/codebases", post(add_codebase))
         .route("/api/images", get(list_images).post(pull_images))
         .route("/api/scans", get(list_scans).post(create_scan))
@@ -747,6 +748,14 @@ async fn get_findings(
         .collect();
 
     Ok(Json(json!({ "scan": scan, "findings": enriched })).into_response())
+}
+
+async fn project_trend(
+    State(st): State<AppState>,
+    AxPath(key): AxPath<String>,
+) -> ApiResult<impl IntoResponse> {
+    let points = st.store.trend(&key).await?;
+    Ok(Json(json!({ "points": points })))
 }
 
 #[derive(Deserialize)]
