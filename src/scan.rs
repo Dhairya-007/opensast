@@ -1,0 +1,676 @@
+//! Scan orchestration: survey the tree, run every applicable engine, merge the
+//! results into one deduplicated set, then apply the quality gate.
+
+use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::config::Config;
+use crate::detect::{self, Survey};
+use crate::docker;
+use crate::engines;
+use crate::model::{Category, Counts, EngineId, Finding, Scan, ScanStatus};
+use crate::sonar::Sonar;
+use crate::store::Store;
+use crate::suppress::Suppressions;
+
+pub struct ScanRequest {
+    pub project: String,
+    pub path: PathBuf,
+    pub engines: Vec<EngineId>,
+}
+
+/// Derives a SonarQube-safe project key from a directory name.
+pub fn project_key(name: &str) -> String {
+    let key: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let key = key.trim_matches('-').to_string();
+    if key.is_empty() {
+        "project".into()
+    } else {
+        key
+    }
+}
+
+/// Runs a full scan, streaming progress into the store so the dashboard can
+/// follow along. Returns the merged findings.
+pub async fn run(
+    store: &Store,
+    cfg: &Config,
+    req: ScanRequest,
+    scan_id: &str,
+) -> Result<Vec<Finding>> {
+    let log = |msg: &str| {
+        let store = store.clone();
+        let id = scan_id.to_string();
+        let msg = msg.to_string();
+        async move {
+            let _ = store.append_log(&id, &msg).await;
+            tracing::info!("{msg}");
+        }
+    };
+
+    store.set_status(scan_id, ScanStatus::Running, None).await?;
+    docker::daemon_ready().await?;
+
+    let source = req
+        .path
+        .canonicalize()
+        .with_context(|| format!("no such directory: {}", req.path.display()))?;
+    if !source.is_dir() {
+        anyhow::bail!("{} is not a directory", source.display());
+    }
+
+    let survey = detect::survey(&source);
+    let langs = survey.ranked();
+    store.set_languages(scan_id, &langs).await?;
+    log(&format!(
+        "surveyed {} files; languages: {}",
+        survey.files,
+        if langs.is_empty() {
+            "none recognized".to_string()
+        } else {
+            langs.join(", ")
+        }
+    ))
+    .await;
+
+    // Say up front where this scan will be shallower than it looks. Reading
+    // "0 findings" as "clean" is the failure this prevents.
+    for line in crate::coverage::caveats_for(&langs) {
+        log(&format!("note — {line}")).await;
+    }
+
+    // Per-scan scratch space for scanner reports and caches.
+    let out_dir = std::env::temp_dir().join(format!("opensast-{scan_id}"));
+    std::fs::create_dir_all(&out_dir)?;
+
+    let mut all: Vec<Finding> = vec![];
+    let mut failures: Vec<String> = vec![];
+
+    // SonarQube first: it is the slowest and the one most likely to need setup,
+    // so surfacing its problems early is kinder than failing at the end.
+    if req.engines.contains(&EngineId::Sonar) {
+        log("running SonarQube analysis").await;
+        match run_sonar(cfg, &req.project, &source, &out_dir, &survey).await {
+            Ok(found) => {
+                log(&format!("SonarQube reported {} issue(s)", found.len())).await;
+                all.extend(found);
+            }
+            Err(e) => {
+                log(&format!("SonarQube step failed: {e:#}")).await;
+                failures.push(format!("sonar: {e}"));
+            }
+        }
+    }
+
+    for id in req.engines.iter().filter(|e| **e != EngineId::Sonar) {
+        let e = engines::engine(*id);
+        if !e.applies(&survey) {
+            log(&format!(
+                "skipping {} (nothing applicable in this tree)",
+                id.as_str()
+            ))
+            .await;
+            continue;
+        }
+        log(&format!("running {}", id.as_str())).await;
+        // A pathological file can hang an analyzer indefinitely; bound it so one
+        // engine cannot strand the whole scan.
+        let attempt = tokio::time::timeout(
+            ENGINE_TIMEOUT,
+            engines::run(e.as_ref(), cfg, &source, &out_dir, &survey),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "timed out after {} minutes",
+                ENGINE_TIMEOUT.as_secs() / 60
+            ))
+        });
+        match attempt {
+            Ok((found, _)) => {
+                log(&format!(
+                    "{} reported {} finding(s)",
+                    id.as_str(),
+                    found.len()
+                ))
+                .await;
+                all.extend(found);
+            }
+            Err(err) => {
+                log(&format!("{} failed: {err:#}", id.as_str())).await;
+                failures.push(format!("{}: {err}", id.as_str()));
+            }
+        }
+    }
+
+    let before = all.len();
+    let mut merged = merge(all);
+    if before != merged.len() {
+        log(&format!(
+            "merged {} raw findings into {} unique ({} reported by more than one engine)",
+            before,
+            merged.len(),
+            before - merged.len()
+        ))
+        .await;
+    }
+
+    // Suppressions are read from the repository being scanned, so the list
+    // travels with the code and is reviewed like any other change.
+    let suppressions = Suppressions::load(&source);
+    if !suppressions.is_empty() {
+        let n = apply_suppressions(&suppressions, &mut merged);
+        log(&format!(
+            "{} suppression rule(s) from {}; {} finding(s) marked as accepted",
+            suppressions.len(),
+            Suppressions::FILENAME,
+            n
+        ))
+        .await;
+    }
+
+    attach_snippets(&source, &mut merged);
+    store.save_findings(scan_id, &merged).await?;
+
+    // A scan where every engine failed is an error, not a clean bill of health.
+    let status = if failures.len() == req.engines.len() && !req.engines.is_empty() {
+        ScanStatus::Error
+    } else {
+        let counts = Counts::from_findings(&merged);
+        match cfg.gate.evaluate(&counts) {
+            Ok(()) => ScanStatus::Passed,
+            Err(_) => ScanStatus::Failed,
+        }
+    };
+    let message = (!failures.is_empty()).then(|| failures.join("; "));
+    store
+        .set_status(scan_id, status, message.as_deref())
+        .await?;
+
+    // Caches can be large; the reports themselves are already in the database.
+    let _ = std::fs::remove_dir_all(&out_dir);
+
+    if status == ScanStatus::Error {
+        anyhow::bail!("every engine failed: {}", failures.join("; "));
+    }
+    Ok(merged)
+}
+
+async fn run_sonar(
+    cfg: &Config,
+    project: &str,
+    source: &Path,
+    out_dir: &Path,
+    survey: &Survey,
+) -> Result<Vec<Finding>> {
+    let sonar = Sonar::new(cfg);
+    if !sonar.is_up().await {
+        anyhow::bail!(
+            "SonarQube is not responding at {}. Run `opensast up` first.",
+            cfg.sonar_url
+        );
+    }
+    let key = project_key(project);
+    sonar.ensure_project(&key, project).await?;
+    sonar
+        .analyze(cfg, &key, source, out_dir, survey, |m| {
+            tracing::info!("{m}")
+        })
+        .await?;
+
+    let mut found = sonar.issues(cfg, &key).await?;
+    found.extend(sonar.hotspots(&key).await.unwrap_or_default());
+    Ok(found)
+}
+
+/// Collapses findings that share a fingerprint, keeping the most severe view and
+/// recording which other engines agreed. Corroboration across engines is a
+/// strong signal, so it is worth showing in the UI.
+pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
+    let mut by_fp: HashMap<String, Finding> = HashMap::new();
+    for f in findings {
+        match by_fp.get_mut(&f.fingerprint) {
+            None => {
+                by_fp.insert(f.fingerprint.clone(), f);
+            }
+            Some(existing) => {
+                // Keep the worst severity: under-reporting is the costlier error.
+                // Whichever row loses still contributes its engine and any
+                // detail the winner lacks.
+                if f.severity > existing.severity {
+                    let loser = std::mem::replace(existing, f);
+                    existing.also_reported_by = loser.also_reported_by;
+                    absorb(
+                        existing,
+                        loser.engine,
+                        loser.remediation,
+                        loser.description,
+                        loser.reference,
+                        loser.snippet,
+                    );
+                } else {
+                    let engine = f.engine;
+                    absorb(
+                        existing,
+                        engine,
+                        f.remediation,
+                        f.description,
+                        f.reference,
+                        f.snippet,
+                    );
+                }
+            }
+        }
+    }
+    let mut out: Vec<Finding> = by_fp.into_values().collect();
+
+    // Order before correlating, not after. correlate_secrets keeps one finding
+    // of each co-located pair and discards the other, so the survivor's
+    // fingerprint depends on the order it sees. Reading that order straight out
+    // of a HashMap made it vary between runs, which reported findings as newly
+    // introduced and resolved on identical code.
+    sort_findings(&mut out);
+    correlate_secrets(&mut out);
+    sort_findings(&mut out);
+    out
+}
+
+/// A total order: every tiebreak is resolved, so the same findings always come
+/// out in the same sequence whatever order the engines produced them in.
+fn sort_findings(out: &mut [Finding]) {
+    out.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then(a.file.cmp(&b.file))
+            .then(a.line.cmp(&b.line))
+            .then(a.rule_id.cmp(&b.rule_id))
+            .then(a.fingerprint.cmp(&b.fingerprint))
+    });
+}
+
+/// Collapses secrets that different engines found in the same place.
+///
+/// Fingerprints include the rule id, and engines never agree on rule ids —
+/// SonarQube calls a committed private key `secrets:S6706` while gitleaks calls
+/// it `private-key` — so fingerprint matching alone almost never correlates
+/// across engines, which is the whole point of running more than one.
+///
+/// For secrets specifically, location is a reliable key: one line holds one
+/// credential, so two engines reporting a secret within a line of each other are
+/// reporting the same credential. This is deliberately *not* applied to other
+/// categories — several distinct CVEs legitimately share one line of a lockfile,
+/// and collapsing those would hide real findings.
+fn correlate_secrets(findings: &mut Vec<Finding>) {
+    let mut keep: Vec<Finding> = Vec::with_capacity(findings.len());
+
+    for f in std::mem::take(findings) {
+        if f.category != Category::Secret || f.line == 0 {
+            keep.push(f);
+            continue;
+        }
+        // Allow a line of slack: engines disagree on whether a multi-line
+        // credential starts at its header or its first content line.
+        let existing = keep.iter_mut().find(|k| {
+            k.category == Category::Secret && k.file == f.file && k.line.abs_diff(f.line) <= 1
+        });
+        match existing {
+            Some(k) => {
+                if f.severity > k.severity {
+                    let loser = std::mem::replace(k, f);
+                    k.also_reported_by = loser.also_reported_by;
+                    absorb(
+                        k,
+                        loser.engine,
+                        loser.remediation,
+                        loser.description,
+                        loser.reference,
+                        loser.snippet,
+                    );
+                } else {
+                    let engine = f.engine;
+                    absorb(
+                        k,
+                        engine,
+                        f.remediation,
+                        f.description,
+                        f.reference,
+                        f.snippet,
+                    );
+                }
+            }
+            None => keep.push(f),
+        }
+    }
+
+    *findings = keep;
+}
+
+/// Marks findings matching `.opensast-ignore`. Returns how many were marked.
+pub fn apply_suppressions(s: &Suppressions, findings: &mut [Finding]) -> usize {
+    let mut n = 0;
+    for f in findings.iter_mut() {
+        if s.matches(&f.fingerprint, &f.rule_id, &f.file) {
+            f.suppressed = true;
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Folds a duplicate's engine and any detail the surviving finding is missing.
+/// Engines differ a lot in how much context they give; taking the union means a
+/// terse report does not hide a useful remediation note from another engine.
+fn absorb(
+    into: &mut Finding,
+    engine: EngineId,
+    remediation: Option<String>,
+    description: String,
+    reference: Option<String>,
+    snippet: Option<String>,
+) {
+    if into.engine != engine && !into.also_reported_by.contains(&engine) {
+        into.also_reported_by.push(engine);
+    }
+    if into.remediation.is_none() {
+        into.remediation = remediation;
+    }
+    if into.description.trim().is_empty() {
+        into.description = description;
+    }
+    if into.reference.is_none() {
+        into.reference = reference;
+    }
+    if into.snippet.is_none() {
+        into.snippet = snippet;
+    }
+}
+
+/// Reads a few lines of context around each finding. Engines that report only a
+/// line number leave the reviewer guessing otherwise.
+pub fn attach_snippets(root: &Path, findings: &mut [Finding]) {
+    let mut cache: HashMap<String, Option<Vec<String>>> = HashMap::new();
+    for f in findings.iter_mut() {
+        if f.snippet.is_some() || f.line == 0 {
+            continue;
+        }
+        let lines = cache.entry(f.file.clone()).or_insert_with(|| {
+            let path = root.join(&f.file);
+            // Do not try to excerpt a binary or a huge generated file.
+            let meta = std::fs::metadata(&path).ok()?;
+            if meta.len() > 2_000_000 {
+                return None;
+            }
+            std::fs::read_to_string(&path)
+                .ok()
+                .map(|s| s.lines().map(String::from).collect())
+        });
+        if let Some(lines) = lines {
+            let idx = (f.line as usize).saturating_sub(1);
+            if idx < lines.len() {
+                let start = idx.saturating_sub(2);
+                let end = (idx + 3).min(lines.len());
+                f.snippet = Some(lines[start..end].join("\n"));
+            }
+        }
+    }
+}
+
+pub fn new_scan(req: &ScanRequest) -> Scan {
+    Scan {
+        id: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+        project: req.project.clone(),
+        path: req.path.display().to_string(),
+        status: ScanStatus::Queued,
+        started_at: crate::now(),
+        finished_at: None,
+        engines: req.engines.iter().map(|e| e.as_str().to_string()).collect(),
+        languages: vec![],
+        counts: Counts::default(),
+        message: None,
+    }
+}
+
+/// Used by the server to avoid piling scans onto a machine that cannot keep up.
+pub const MAX_CONCURRENT_SCANS: usize = 2;
+
+/// Ceiling for a single engine. Generous, because a first run also pays for
+/// pulling the image and warming a vulnerability database.
+pub const ENGINE_TIMEOUT: Duration = Duration::from_secs(1800);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Severity;
+
+    fn secret(engine: EngineId, sev: Severity, file: &str, line: u32, rule: &str) -> Finding {
+        let mut x = f(engine, sev, rule);
+        x.category = Category::Secret;
+        x.file = file.into();
+        x.line = line;
+        x.rule_id = rule.into();
+        x.fingerprint = format!("{rule}-{line}");
+        x
+    }
+
+    #[test]
+    fn merging_is_order_independent() {
+        // The engines finish in whatever order they finish in, and findings
+        // used to come out of a HashMap, so identical input could produce a
+        // different surviving fingerprint each run. That showed up as findings
+        // appearing and disappearing between scans of unchanged code.
+        let build = || {
+            vec![
+                secret(
+                    EngineId::Sonar,
+                    Severity::Critical,
+                    "config.py",
+                    12,
+                    "secrets:S6689",
+                ),
+                secret(
+                    EngineId::Gitleaks,
+                    Severity::Critical,
+                    "config.py",
+                    12,
+                    "aws-token",
+                ),
+                secret(
+                    EngineId::Semgrep,
+                    Severity::Critical,
+                    "config.py",
+                    13,
+                    "generic-secret",
+                ),
+                f(EngineId::Trivy, Severity::High, "cve-1"),
+                f(EngineId::Semgrep, Severity::Medium, "rule-x"),
+            ]
+        };
+
+        let forward: Vec<String> = merge(build()).into_iter().map(|x| x.fingerprint).collect();
+        let mut reversed = build();
+        reversed.reverse();
+        let backward: Vec<String> = merge(reversed).into_iter().map(|x| x.fingerprint).collect();
+        let mut rotated = build();
+        rotated.rotate_left(2);
+        let rotated: Vec<String> = merge(rotated).into_iter().map(|x| x.fingerprint).collect();
+
+        assert_eq!(forward, backward, "reversing the input changed the result");
+        assert_eq!(forward, rotated, "rotating the input changed the result");
+    }
+
+    #[test]
+    fn co_located_secrets_from_different_engines_collapse() {
+        // The real case: SonarQube and gitleaks reporting one private key, each
+        // under its own rule id and one line apart.
+        let mut findings = vec![
+            secret(
+                EngineId::Sonar,
+                Severity::Critical,
+                "config.py",
+                23,
+                "secrets:S6706",
+            ),
+            secret(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                "config.py",
+                22,
+                "private-key",
+            ),
+        ];
+        correlate_secrets(&mut findings);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].also_reported_by.len() == 1);
+    }
+
+    #[test]
+    fn distinct_secrets_in_one_file_stay_separate() {
+        let mut findings = vec![
+            secret(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                "config.py",
+                11,
+                "aws-token",
+            ),
+            secret(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                "config.py",
+                16,
+                "stripe-token",
+            ),
+        ];
+        correlate_secrets(&mut findings);
+        assert_eq!(
+            findings.len(),
+            2,
+            "different lines are different credentials"
+        );
+    }
+
+    #[test]
+    fn dependency_findings_on_one_line_are_never_collapsed() {
+        // A lockfile legitimately carries many CVEs at the same location;
+        // collapsing them would hide real findings.
+        let mut a = f(EngineId::Trivy, Severity::High, "cve-1");
+        let mut b = f(EngineId::Trivy, Severity::High, "cve-2");
+        for x in [&mut a, &mut b] {
+            x.category = Category::Dependency;
+            x.file = "requirements.txt".into();
+            x.line = 0;
+        }
+        let mut findings = vec![a, b];
+        correlate_secrets(&mut findings);
+        assert_eq!(findings.len(), 2);
+    }
+
+    fn f(engine: EngineId, sev: Severity, fp: &str) -> Finding {
+        Finding {
+            fingerprint: fp.into(),
+            engine,
+            also_reported_by: vec![],
+            rule_id: "r".into(),
+            title: "t".into(),
+            description: String::new(),
+            severity: sev,
+            file: "a.py".into(),
+            line: 1,
+            end_line: None,
+            cwe: vec![],
+            owasp: vec![],
+            remediation: None,
+            snippet: None,
+            reference: None,
+            suppressed: false,
+            category: Category::Code,
+            deep_link: None,
+        }
+    }
+
+    #[test]
+    fn merge_records_corroborating_engines() {
+        let out = merge(vec![
+            f(EngineId::Sonar, Severity::Medium, "abc"),
+            f(EngineId::Semgrep, Severity::High, "abc"),
+        ]);
+        assert_eq!(out.len(), 1);
+        // The worse severity wins.
+        assert_eq!(out[0].severity, Severity::High);
+        assert_eq!(out[0].engine, EngineId::Semgrep);
+        assert!(out[0].also_reported_by.contains(&EngineId::Sonar));
+    }
+
+    #[test]
+    fn merge_takes_the_union_of_detail() {
+        let mut a = f(EngineId::Sonar, Severity::High, "abc");
+        a.remediation = None;
+        let mut b = f(EngineId::Semgrep, Severity::Medium, "abc");
+        b.remediation = Some("upgrade it".into());
+        let out = merge(vec![a, b]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].severity, Severity::High);
+        // The less severe duplicate still contributed its fix advice.
+        assert_eq!(out[0].remediation.as_deref(), Some("upgrade it"));
+        assert!(out[0].also_reported_by.contains(&EngineId::Semgrep));
+    }
+
+    #[test]
+    fn merge_keeps_distinct_findings() {
+        let out = merge(vec![
+            f(EngineId::Sonar, Severity::Medium, "abc"),
+            f(EngineId::Semgrep, Severity::High, "def"),
+        ]);
+        assert_eq!(out.len(), 2);
+        // Sorted worst-first.
+        assert_eq!(out[0].severity, Severity::High);
+    }
+
+    #[test]
+    fn suppressed_findings_are_marked_but_kept() {
+        let mut findings = vec![
+            f(EngineId::Semgrep, Severity::Critical, "keep"),
+            f(EngineId::Semgrep, Severity::Critical, "hide"),
+        ];
+        findings[1].file = "tests/fixture.py".into();
+
+        let s = Suppressions::parse("path:tests/**");
+        assert_eq!(apply_suppressions(&s, &mut findings), 1);
+
+        // Kept in the list, so the backlog stays visible...
+        assert_eq!(findings.len(), 2);
+        assert!(findings[1].suppressed);
+        // ...but excluded from the counts the gate reads.
+        let counts = Counts::from_findings(&findings);
+        assert_eq!(counts.critical, 1);
+        assert!(crate::model::Gate::default().evaluate(&counts).is_err());
+    }
+
+    #[test]
+    fn suppressing_everything_passes_the_gate() {
+        let mut findings = vec![f(EngineId::Semgrep, Severity::Critical, "x")];
+        let s = Suppressions::parse("path:**");
+        apply_suppressions(&s, &mut findings);
+        let counts = Counts::from_findings(&findings);
+        assert_eq!(counts.total(), 0);
+        assert!(crate::model::Gate::default().evaluate(&counts).is_ok());
+    }
+
+    #[test]
+    fn project_keys_are_sonar_safe() {
+        assert_eq!(project_key("My App (v2)"), "My-App--v2");
+        assert_eq!(project_key("---"), "project");
+        assert_eq!(project_key("ok_name-1"), "ok_name-1");
+    }
+}

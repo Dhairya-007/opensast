@@ -1,0 +1,557 @@
+//! The open-source analyzers layered on top of SonarQube Community Edition.
+//!
+//! Community Edition has no taint analysis, no dependency (SCA) scanning and no
+//! secret detection worth the name. Each engine here fills one of those gaps and
+//! reports into the shared [`Finding`] shape.
+
+use anyhow::{bail, Context, Result};
+use serde_json::Value;
+use std::path::Path;
+
+use crate::config::Config;
+use crate::detect::Survey;
+use crate::docker::{self, ContainerRun};
+use crate::model::{Category, EngineId, Finding, Severity};
+
+/// How to invoke one engine's container.
+pub struct Plan {
+    pub image: String,
+    pub args: Vec<String>,
+    /// `None` means `--network none`.
+    pub network: Option<String>,
+    pub env: Vec<(String, String)>,
+    /// Report file inside `/out`; `None` means parse stdout.
+    pub report_file: Option<String>,
+    /// Exit codes that are not a failure. Most scanners exit non-zero purely
+    /// because they found something, which is not an error.
+    pub ok_codes: Vec<i32>,
+}
+
+pub trait Engine: Send + Sync {
+    fn id(&self) -> EngineId;
+    /// One line for the dashboard, explaining why this engine is in the set.
+    fn purpose(&self) -> &'static str;
+    fn plan(&self, cfg: &Config, survey: &Survey) -> Plan;
+    fn parse(&self, raw: &str) -> Result<Vec<Finding>>;
+    /// Skip engines that cannot say anything about this tree.
+    fn applies(&self, _survey: &Survey) -> bool {
+        true
+    }
+}
+
+pub fn engine(id: EngineId) -> Box<dyn Engine> {
+    match id {
+        EngineId::Semgrep => Box::new(Semgrep),
+        EngineId::Gitleaks => Box::new(Gitleaks),
+        EngineId::Trivy => Box::new(Trivy),
+        // SonarQube is not a container we run over /src the same way; it has its
+        // own scanner plus a server API to read back. See `sonar.rs`.
+        EngineId::Sonar => Box::new(Semgrep),
+    }
+}
+
+/// Pull, run and parse one engine.
+pub async fn run(
+    e: &dyn Engine,
+    cfg: &Config,
+    source: &Path,
+    out_dir: &Path,
+    survey: &Survey,
+) -> Result<(Vec<Finding>, String)> {
+    let plan = e.plan(cfg, survey);
+    docker::pull(&plan.image).await?;
+
+    let out = docker::run_scanner(ContainerRun {
+        image: &plan.image,
+        source,
+        out_dir,
+        args: plan.args,
+        network: plan.network.as_deref(),
+        env: plan.env,
+        secret_env: vec![],
+    })
+    .await?;
+
+    let mut log = out.stderr.clone();
+    if !plan.ok_codes.contains(&out.status) {
+        bail!(
+            "{} exited with {}: {}",
+            e.id().as_str(),
+            out.status,
+            tail(&out.stderr, 600)
+        );
+    }
+
+    let raw = match &plan.report_file {
+        Some(name) => {
+            let p = out_dir.join(name);
+            if !p.exists() {
+                // Nothing written and a clean exit means nothing was found.
+                log.push_str("\nno report file produced; treating as zero findings");
+                return Ok((vec![], log));
+            }
+            std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?
+        }
+        None => out.stdout.clone(),
+    };
+
+    if raw.trim().is_empty() {
+        return Ok((vec![], log));
+    }
+
+    let findings = e
+        .parse(&raw)
+        .with_context(|| format!("parsing {} output", e.id().as_str()))?;
+    Ok((findings, log))
+}
+
+fn tail(s: &str, n: usize) -> String {
+    let t = s.trim();
+    if t.len() <= n {
+        return t.to_string();
+    }
+    t[t.len() - n..].to_string()
+}
+
+/// Paths come back prefixed with the container mount point; strip it so they
+/// match what the user sees in their editor.
+fn rel(path: &str) -> String {
+    path.trim_start_matches("/src/")
+        .trim_start_matches("/src")
+        .trim_start_matches('/')
+        .to_string()
+}
+
+fn strings(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn finish(mut f: Finding) -> Finding {
+    f.compute_fingerprint();
+    f
+}
+
+fn base(engine: EngineId, severity: Severity, file: String, line: u32) -> Finding {
+    Finding {
+        fingerprint: String::new(),
+        engine,
+        also_reported_by: vec![],
+        rule_id: String::new(),
+        title: String::new(),
+        description: String::new(),
+        severity,
+        file,
+        line,
+        end_line: None,
+        cwe: vec![],
+        owasp: vec![],
+        remediation: None,
+        snippet: None,
+        reference: None,
+        suppressed: false,
+        category: Category::Code,
+        deep_link: None,
+    }
+}
+
+// ---------------------------------------------------------------- Semgrep ---
+
+/// Real taint-tracking rules: injection, SSRF, deserialization, path traversal.
+/// This is the single biggest gap in Community Edition.
+pub struct Semgrep;
+
+impl Engine for Semgrep {
+    fn id(&self) -> EngineId {
+        EngineId::Semgrep
+    }
+
+    fn purpose(&self) -> &'static str {
+        "Taint-tracking security rules (injection, SSRF, deserialization) that Community Edition does not ship."
+    }
+
+    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
+        let mut args = vec!["semgrep".into(), "scan".into()];
+        for r in &cfg.semgrep_rules {
+            args.push("--config".into());
+            args.push(r.clone());
+        }
+        args.extend([
+            "--json".into(),
+            "--output".into(),
+            "/out/semgrep.json".into(),
+            "--quiet".into(),
+            "--no-git-ignore".into(),
+            // Keep one bad file from aborting the whole run.
+            "--timeout".into(),
+            "30".into(),
+            "/src".into(),
+        ]);
+        Plan {
+            image: cfg.images.semgrep.clone(),
+            args,
+            // Rule packs are fetched from the registry.
+            network: Some("bridge".into()),
+            env: vec![
+                ("SEMGREP_SEND_METRICS".into(), "off".into()),
+                ("SEMGREP_ENABLE_VERSION_CHECK".into(), "0".into()),
+            ],
+            report_file: Some("semgrep.json".into()),
+            ok_codes: vec![0, 1],
+        }
+    }
+
+    fn parse(&self, raw: &str) -> Result<Vec<Finding>> {
+        let v: Value = serde_json::from_str(raw)?;
+        let mut out = vec![];
+        for r in v["results"].as_array().into_iter().flatten() {
+            let extra = &r["extra"];
+            let meta = &extra["metadata"];
+            let line = r["start"]["line"].as_u64().unwrap_or(0) as u32;
+
+            // Semgrep's three levels are coarse. Promote high-impact security
+            // rules so they do not sit next to style warnings.
+            let mut severity = match extra["severity"].as_str().unwrap_or("INFO") {
+                "ERROR" => Severity::High,
+                "WARNING" => Severity::Medium,
+                _ => Severity::Low,
+            };
+            let impact = meta["impact"].as_str().unwrap_or("");
+            let confidence = meta["confidence"].as_str().unwrap_or("");
+            if severity == Severity::High && impact == "HIGH" && confidence == "HIGH" {
+                severity = Severity::Critical;
+            }
+
+            let mut f = base(
+                EngineId::Semgrep,
+                severity,
+                rel(r["path"].as_str().unwrap_or_default()),
+                line,
+            );
+            f.rule_id = r["check_id"].as_str().unwrap_or("semgrep").to_string();
+            f.title = extra["message"]
+                .as_str()
+                .unwrap_or("Semgrep finding")
+                .lines()
+                .next()
+                .unwrap_or("Semgrep finding")
+                .trim()
+                .to_string();
+            f.description = extra["message"].as_str().unwrap_or_default().trim().into();
+            f.end_line = r["end"]["line"].as_u64().map(|x| x as u32);
+            f.cwe = strings(meta.get("cwe"));
+            f.owasp = strings(meta.get("owasp"));
+            f.snippet = extra["lines"].as_str().map(|s| s.trim_end().to_string());
+            f.remediation = meta["fix"].as_str().map(String::from);
+            f.reference = strings(meta.get("references")).into_iter().next();
+            let rule = f.rule_id.to_ascii_lowercase();
+            f.category = if rule.contains("secret") || rule.contains("hardcoded") {
+                Category::Secret
+            } else if rule.contains("dockerfile") || rule.contains("terraform") {
+                Category::Misconfig
+            } else {
+                Category::Code
+            };
+            out.push(finish(f));
+        }
+        Ok(out)
+    }
+}
+
+// --------------------------------------------------------------- Gitleaks ---
+
+/// Committed credentials. Always critical: a leaked key is exploitable the
+/// moment the repository is readable.
+pub struct Gitleaks;
+
+impl Engine for Gitleaks {
+    fn id(&self) -> EngineId {
+        EngineId::Gitleaks
+    }
+
+    fn purpose(&self) -> &'static str {
+        "Hardcoded secrets and credentials, including the full git history when one is present."
+    }
+
+    fn plan(&self, cfg: &Config, survey: &Survey) -> Plan {
+        let mut args = vec![
+            "detect".into(),
+            "--source".into(),
+            "/src".into(),
+            "--report-format".into(),
+            "json".into(),
+            "--report-path".into(),
+            "/out/gitleaks.json".into(),
+            // Never write a live credential into the report or the database.
+            "--redact".into(),
+            // Finding a secret is a result, not a tool failure.
+            "--exit-code".into(),
+            "0".into(),
+        ];
+        let mut env = vec![];
+        if survey.has_git {
+            // With a repository present, scan the history too: deleting a
+            // secret in a later commit does not remove it from the clone.
+            // Git refuses to read a tree owned by another uid, which is always
+            // the case for a bind mount, so mark it safe for this run only.
+            env.push(("GIT_CONFIG_COUNT".to_string(), "1".to_string()));
+            env.push(("GIT_CONFIG_KEY_0".to_string(), "safe.directory".to_string()));
+            env.push(("GIT_CONFIG_VALUE_0".to_string(), "/src".to_string()));
+        } else {
+            args.push("--no-git".into());
+        }
+        Plan {
+            image: cfg.images.gitleaks.clone(),
+            args,
+            network: None,
+            env,
+            report_file: Some("gitleaks.json".into()),
+            ok_codes: vec![0, 1],
+        }
+    }
+
+    fn parse(&self, raw: &str) -> Result<Vec<Finding>> {
+        let v: Value = serde_json::from_str(raw)?;
+        let mut out = vec![];
+        for r in v.as_array().into_iter().flatten() {
+            let mut f = base(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                rel(r["File"].as_str().unwrap_or_default()),
+                r["StartLine"].as_u64().unwrap_or(0) as u32,
+            );
+            let rule = r["RuleID"].as_str().unwrap_or("secret");
+            f.rule_id = format!("gitleaks.{rule}");
+            f.title = format!(
+                "Hardcoded secret: {}",
+                r["Description"].as_str().unwrap_or(rule)
+            );
+            f.description = format!(
+                "A credential matching the `{rule}` pattern is committed to the repository. \
+                 Anyone with read access to this repo, including its history, can use it."
+            );
+            f.end_line = r["EndLine"].as_u64().map(|x| x as u32);
+            f.cwe = vec!["CWE-798".into()];
+            f.remediation = Some(
+                "Revoke and rotate this credential now — removing it from the code does not \
+                 undo the exposure. Then move it to a secret manager or an environment variable."
+                    .into(),
+            );
+            // `--redact` means Match is already masked; safe to show.
+            f.snippet = r["Match"].as_str().map(|s| s.trim().to_string());
+            f.category = Category::Secret;
+            out.push(finish(f));
+        }
+        Ok(out)
+    }
+}
+
+// ------------------------------------------------------------------ Trivy ---
+
+/// Vulnerable dependencies and insecure infrastructure-as-code.
+pub struct Trivy;
+
+impl Engine for Trivy {
+    fn id(&self) -> EngineId {
+        EngineId::Trivy
+    }
+
+    fn purpose(&self) -> &'static str {
+        "Known-vulnerable dependencies (CVEs) and insecure infrastructure-as-code."
+    }
+
+    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
+        Plan {
+            image: cfg.images.trivy.clone(),
+            args: vec![
+                "filesystem".into(),
+                "--scanners".into(),
+                "vuln,misconfig".into(),
+                "--format".into(),
+                "json".into(),
+                "--output".into(),
+                "/out/trivy.json".into(),
+                "--quiet".into(),
+                "--exit-code".into(),
+                "0".into(),
+                "/src".into(),
+            ],
+            // Needs to fetch its vulnerability database.
+            network: Some("bridge".into()),
+            env: vec![("TRIVY_CACHE_DIR".into(), "/out/.trivy-cache".into())],
+            report_file: Some("trivy.json".into()),
+            ok_codes: vec![0],
+        }
+    }
+
+    fn parse(&self, raw: &str) -> Result<Vec<Finding>> {
+        let v: Value = serde_json::from_str(raw)?;
+        let mut out = vec![];
+        for res in v["Results"].as_array().into_iter().flatten() {
+            let target = rel(res["Target"].as_str().unwrap_or_default());
+
+            for vuln in res["Vulnerabilities"].as_array().into_iter().flatten() {
+                let id = vuln["VulnerabilityID"].as_str().unwrap_or("CVE");
+                let pkg = vuln["PkgName"].as_str().unwrap_or("dependency");
+                let installed = vuln["InstalledVersion"].as_str().unwrap_or("?");
+                let mut f = base(
+                    EngineId::Trivy,
+                    Severity::parse(vuln["Severity"].as_str().unwrap_or("UNKNOWN")),
+                    target.clone(),
+                    0,
+                );
+                f.rule_id = id.to_string();
+                f.title = format!("{pkg} {installed} is affected by {id}");
+                f.description = vuln["Title"]
+                    .as_str()
+                    .or_else(|| vuln["Description"].as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                f.cwe = strings(vuln.get("CweIDs"));
+                f.reference = vuln["PrimaryURL"].as_str().map(String::from);
+                f.remediation = match vuln["FixedVersion"].as_str() {
+                    Some(fixed) if !fixed.is_empty() => {
+                        Some(format!("Upgrade {pkg} to {fixed} or later."))
+                    }
+                    _ => Some(format!(
+                        "No fixed version is published yet. Check whether your code reaches the \
+                         affected part of {pkg}, and pin or replace it if it does."
+                    )),
+                };
+                f.category = Category::Dependency;
+                out.push(finish(f));
+            }
+
+            for mis in res["Misconfigurations"].as_array().into_iter().flatten() {
+                let mut f = base(
+                    EngineId::Trivy,
+                    Severity::parse(mis["Severity"].as_str().unwrap_or("UNKNOWN")),
+                    target.clone(),
+                    mis["CauseMetadata"]["StartLine"].as_u64().unwrap_or(0) as u32,
+                );
+                f.rule_id = mis["ID"].as_str().unwrap_or("misconfig").to_string();
+                f.title = mis["Title"].as_str().unwrap_or("Misconfiguration").into();
+                f.description = mis["Message"]
+                    .as_str()
+                    .or_else(|| mis["Description"].as_str())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                f.remediation = mis["Resolution"].as_str().map(String::from);
+                f.reference = mis["PrimaryURL"].as_str().map(String::from);
+                f.category = Category::Misconfig;
+                out.push(finish(f));
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_semgrep_report() {
+        let raw = r#"{"results":[{
+            "check_id":"python.lang.security.audit.exec-detected",
+            "path":"/src/app/views.py",
+            "start":{"line":42},"end":{"line":42},
+            "extra":{"message":"Detected exec() of user input.\nThis is RCE.",
+              "severity":"ERROR","lines":"exec(request.GET['q'])",
+              "metadata":{"cwe":["CWE-95"],"owasp":["A03:2021"],
+                "impact":"HIGH","confidence":"HIGH",
+                "references":["https://example.test/rce"]}}}]}"#;
+        let f = Semgrep.parse(raw).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].file, "app/views.py");
+        assert_eq!(f[0].line, 42);
+        // HIGH impact + HIGH confidence is promoted past plain ERROR.
+        assert_eq!(f[0].severity, Severity::Critical);
+        assert_eq!(f[0].title, "Detected exec() of user input.");
+        assert_eq!(f[0].cwe, vec!["CWE-95"]);
+    }
+
+    #[test]
+    fn parses_gitleaks_report() {
+        let raw = r#"[{"Description":"AWS Access Key","StartLine":3,"EndLine":3,
+            "File":"/src/config/settings.py","RuleID":"aws-access-token",
+            "Match":"AKIA****************"}]"#;
+        let f = Gitleaks.parse(raw).unwrap();
+        assert_eq!(f[0].severity, Severity::Critical);
+        assert_eq!(f[0].category, Category::Secret);
+        assert_eq!(f[0].file, "config/settings.py");
+        assert_eq!(f[0].cwe, vec!["CWE-798"]);
+        assert!(f[0].remediation.as_ref().unwrap().contains("Revoke"));
+    }
+
+    #[test]
+    fn parses_trivy_vulns_and_misconfig() {
+        let raw = r#"{"Results":[
+          {"Target":"/src/package-lock.json","Vulnerabilities":[
+            {"VulnerabilityID":"CVE-2021-23337","PkgName":"lodash",
+             "InstalledVersion":"4.17.20","FixedVersion":"4.17.21",
+             "Severity":"HIGH","Title":"Command injection in lodash",
+             "CweIDs":["CWE-78"],"PrimaryURL":"https://example.test/cve"}]},
+          {"Target":"/src/Dockerfile","Misconfigurations":[
+            {"ID":"DS002","Title":"Image runs as root","Severity":"MEDIUM",
+             "Message":"Specify USER","Resolution":"Add a USER directive",
+             "CauseMetadata":{"StartLine":1}}]}]}"#;
+        let f = Trivy.parse(raw).unwrap();
+        assert_eq!(f.len(), 2);
+        assert_eq!(f[0].severity, Severity::High);
+        assert_eq!(f[0].category, Category::Dependency);
+        assert_eq!(f[1].category, Category::Misconfig);
+        assert!(f[0].remediation.as_ref().unwrap().contains("4.17.21"));
+        assert_eq!(f[1].file, "Dockerfile");
+        assert_eq!(f[1].line, 1);
+    }
+
+    #[test]
+    fn gitleaks_scans_history_only_when_a_repo_is_present() {
+        let cfg = Config::default();
+        let mut survey = Survey {
+            has_git: false,
+            ..Default::default()
+        };
+
+        let plain = Gitleaks.plan(&cfg, &survey);
+        assert!(plain.args.iter().any(|a| a == "--no-git"));
+        assert!(plain.env.is_empty());
+
+        survey.has_git = true;
+        let with_git = Gitleaks.plan(&cfg, &survey);
+        assert!(!with_git.args.iter().any(|a| a == "--no-git"));
+        // Git will not read a bind-mounted tree owned by another uid without this.
+        assert!(with_git
+            .env
+            .iter()
+            .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "safe.directory"));
+    }
+
+    #[test]
+    fn scanners_never_run_with_host_network() {
+        let cfg = Config::default();
+        let survey = Survey::default();
+        for plan in [
+            Semgrep.plan(&cfg, &survey),
+            Gitleaks.plan(&cfg, &survey),
+            Trivy.plan(&cfg, &survey),
+        ] {
+            assert_ne!(plan.network.as_deref(), Some("host"));
+        }
+    }
+
+    #[test]
+    fn empty_reports_are_not_errors() {
+        assert!(Semgrep.parse(r#"{"results":[]}"#).unwrap().is_empty());
+        assert!(Gitleaks.parse("[]").unwrap().is_empty());
+        assert!(Trivy.parse(r#"{"Results":null}"#).unwrap().is_empty());
+    }
+}

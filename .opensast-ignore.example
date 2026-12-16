@@ -1,0 +1,32 @@
+# OpenSAST suppressions.
+#
+# Copy to `.opensast-ignore` in the root of the repository you scan. Suppressed
+# findings still appear in the dashboard and reports, marked "accepted" — they
+# are only excluded from the counts the quality gate reads.
+#
+# Commit this file. A suppression is a decision to accept risk, and it should be
+# reviewed like any other change. Say why, with a link.
+
+# --- By path ----------------------------------------------------------------
+# Bare lines and `path:` lines are path patterns. `*` stays inside one segment,
+# `**` crosses segments, a trailing `/` matches everything under a directory.
+
+tests/**
+path:**/fixtures/**
+
+# Deliberately vulnerable code used for OpenSAST's own integration tests.
+path:testdata/vulnerable/**
+
+# --- By rule ------------------------------------------------------------------
+# Every finding from a rule. Useful when a rule does not apply to your stack.
+
+# This service has no HTTP surface; CSRF rules are noise here. See TICKET-184.
+# rule:python.django.security.audit.csrf-exempt
+
+# --- By fingerprint -----------------------------------------------------------
+# One specific finding. Copy the fingerprint from the dashboard or the SARIF
+# report. Survives reformatting and small edits above the finding, but not a
+# move to another file.
+
+# Known: hardcoded credential in a fixture, rotated and inert. TICKET-201.
+# fingerprint:a1b2c3d4e5f60718

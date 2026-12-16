@@ -1,0 +1,154 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+use crate::model::Gate;
+
+/// Everything OpenSAST needs to know that is not per-scan. Persisted as JSON in
+/// the state directory so `opensast up` and `opensast serve` agree on the token.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Config {
+    /// Where SonarQube Community Edition is reachable from the host (and from
+    /// your browser).
+    pub sonar_url: String,
+    /// How the scanner container reaches SonarQube. A container cannot use the
+    /// host's `localhost`, so it joins the Compose network and uses the service
+    /// name instead.
+    #[serde(default = "default_internal_url")]
+    pub sonar_internal_url: String,
+    /// Compose network the scanner joins to reach the server.
+    #[serde(default = "default_network")]
+    pub sonar_network: String,
+    /// Sonar issue types worth surfacing. Code smells are excluded by default:
+    /// this is a security tool, and they drown out the findings that matter.
+    #[serde(default = "default_sonar_types")]
+    pub sonar_types: Vec<String>,
+    /// Generated on first `opensast up`; never the admin password.
+    #[serde(default)]
+    pub sonar_token: Option<String>,
+    /// Replaces the default `admin` password, which SonarQube forces you to change.
+    #[serde(default)]
+    pub sonar_password: Option<String>,
+    #[serde(default = "default_engines")]
+    pub engines: Vec<String>,
+    #[serde(default)]
+    pub gate: Gate,
+    #[serde(default = "default_semgrep_rules")]
+    pub semgrep_rules: Vec<String>,
+    /// Pinned so a scan is reproducible; bump deliberately.
+    #[serde(default = "default_images")]
+    pub images: Images,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Images {
+    pub sonar_scanner: String,
+    pub semgrep: String,
+    pub gitleaks: String,
+    pub trivy: String,
+}
+
+fn default_images() -> Images {
+    Images {
+        sonar_scanner: "sonarsource/sonar-scanner-cli:11".into(),
+        semgrep: "semgrep/semgrep:1.97.0".into(),
+        gitleaks: "zricethezav/gitleaks:v8.21.2".into(),
+        trivy: "aquasec/trivy:0.57.0".into(),
+    }
+}
+
+fn default_internal_url() -> String {
+    "http://sonarqube:9000".into()
+}
+
+fn default_network() -> String {
+    "opensast_default".into()
+}
+
+fn default_sonar_types() -> Vec<String> {
+    vec!["VULNERABILITY".into(), "BUG".into()]
+}
+
+fn default_engines() -> Vec<String> {
+    vec![
+        "sonar".into(),
+        "semgrep".into(),
+        "gitleaks".into(),
+        "trivy".into(),
+    ]
+}
+
+fn default_semgrep_rules() -> Vec<String> {
+    // Registry packs that need no account. `p/default` is deliberately excluded:
+    // it is noisy and mostly non-security.
+    vec![
+        "p/security-audit".into(),
+        "p/secrets".into(),
+        "p/owasp-top-ten".into(),
+    ]
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            sonar_url: "http://localhost:9000".into(),
+            sonar_internal_url: default_internal_url(),
+            sonar_network: default_network(),
+            sonar_types: default_sonar_types(),
+            sonar_token: None,
+            sonar_password: None,
+            engines: default_engines(),
+            gate: Gate::default(),
+            semgrep_rules: default_semgrep_rules(),
+            images: default_images(),
+        }
+    }
+}
+
+impl Default for Gate {
+    fn default() -> Self {
+        Gate {
+            critical: Some(1),
+            high: Some(1),
+            medium: None,
+            low: None,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(dir: &Path) -> Result<Config> {
+        let path = dir.join("config.json");
+        if !path.exists() {
+            return Ok(Config::default());
+        }
+        let raw = std::fs::read_to_string(&path)
+            .with_context(|| format!("reading {}", path.display()))?;
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let path = dir.join("config.json");
+        std::fs::write(&path, serde_json::to_vec_pretty(self)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+        // Holds a SonarQube token: keep it off other accounts on the box.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(())
+    }
+}
+
+/// `$OPENSAST_HOME`, else `.opensast` next to the working directory.
+pub fn state_dir(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Ok(p) = std::env::var("OPENSAST_HOME") {
+        return PathBuf::from(p);
+    }
+    PathBuf::from(".opensast")
+}

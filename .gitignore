@@ -1,5 +1,5 @@
 /target
-/.palisade
+/.opensast
 *.db
 *.db-journal
 .DS_Store

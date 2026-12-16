@@ -1,0 +1,5 @@
+target
+.git
+.opensast
+reports
+*.db

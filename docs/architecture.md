@@ -1,0 +1,127 @@
+# Architecture
+
+OpenSAST is a coordinator. It runs analyzers that already exist, in containers,
+and spends its own effort on the part none of them do: turning four incompatible
+result sets into one list a person can act on.
+
+## The pipeline
+
+```
+opensast scan ~/code/api
+   │
+   ├── 1. survey        walk the tree once: languages, file count, is there a .git?
+   │
+   ├── 2. analyze       one container per engine, in sequence
+   │       ├─ SonarQube   scanner container → server → wait on the CE task → read API
+   │       ├─ Semgrep     taint rules                 (needs network: rule packs)
+   │       ├─ gitleaks    secrets, incl. git history  (no network)
+   │       └─ Trivy       dependency CVEs, IaC        (needs network: CVE database)
+   │
+   ├── 3. merge         group by fingerprint, keep the worst severity,
+   │                    union the detail, record which engines agreed
+   │
+   ├── 4. enrich        attach code snippets, mark suppressed, compare against
+   │                    earlier scans of this project to flag what is new
+   │
+   └── 5. report        SQLite → dashboard · SARIF · HTML · gate exit code
+```
+
+## Why these boundaries
+
+**Containers, not local installs.** Four analyzers in four languages, each with
+its own toolchain. Requiring users to install Python, Go and a JRE correctly is
+the fastest way to make a tool unusable. The cost is a Docker dependency and a
+slow first run.
+
+**Sequential, not parallel.** Four analyzers running at once on a laptop
+saturates I/O and makes everything slower, and SonarQube alone wants 2 GB. The
+per-engine timeout exists so one hung analyzer cannot strand the scan.
+
+**SQLite, not Postgres.** The data is small and single-writer. The one real
+requirement is that the dashboard can read while a scan writes, which WAL mode
+handles.
+
+**Embedded dashboard.** `include_dir!` bakes `web/` into the binary, so there is
+no npm build step for contributors and no asset path to get wrong at runtime.
+
+## Fingerprinting
+
+The merge step is the reason this tool exists rather than a shell script. The
+fingerprint is:
+
+```
+sha256(file + normalized_rule + line / 5)[..16]
+```
+
+Three deliberate choices:
+
+- **The engine is excluded.** Otherwise the same vulnerability found by SonarQube
+  and Semgrep stays two rows, which is the problem being solved.
+- **Rule IDs are normalized to their last segment.** `javasecurity:S2076`,
+  `java.lang.security.s2076` and `S2076` all become `s2076`. Engines prefix
+  differently for the same underlying rule.
+- **Lines are bucketed by 5.** An unrelated edit above a finding shifts its line
+  number; without bucketing every finding below the edit looks new. The cost is
+  that two genuinely distinct findings of the same rule within five lines of each
+  other collapse. That trade favors a usable "what did I just introduce" view.
+
+Fingerprints are stable across runs, which is what makes `is_new` and
+`fingerprint:` suppressions work.
+
+### Why fingerprints alone are not enough
+
+Including the rule ID means fingerprint matching almost never correlates *across*
+engines, because engines do not share rule IDs. SonarQube reports a committed
+private key as `secrets:S6706`; gitleaks reports it as `private-key`. Nothing
+links them, so running four engines produced four rows for one credential — the
+exact duplication the merge step exists to remove.
+
+So findings also carry a **category** (secret, dependency, misconfiguration,
+code), assigned per engine from its rule namespace. For secrets, location is a
+reliable second key: one line holds one credential, so two engines reporting a
+secret within a line of each other are reporting the same one. Correlating on
+`(file, line ±1, category == Secret)` collapsed 10 rows to 4 on the test fixture.
+
+This is deliberately **not** applied to other categories. A lockfile legitimately
+carries dozens of distinct CVEs at the same location, and collapsing those would
+hide real findings. There is a test asserting exactly that.
+
+## Severity
+
+Four engines, four scales, normalized to five levels. The mappings are not
+arbitrary and each is commented at its site:
+
+| Source | Mapping |
+| --- | --- |
+| SonarQube | Prefers the newer per-quality `impacts[SECURITY]` over the legacy severity; `BLOCKER`/`CRITICAL` → critical, `MAJOR` → high |
+| Semgrep | `ERROR` → high, promoted to critical when the rule metadata reports **both** high impact and high confidence |
+| gitleaks | Always critical. A committed credential is exploitable as soon as the repo is readable |
+| Trivy | Its own `CRITICAL`…`LOW` maps directly |
+
+On merge the **worst** severity wins — under-reporting a real vulnerability costs
+more than over-reporting a minor one — but the losing row still contributes any
+remediation text, description, reference or snippet the winner lacks.
+
+## Trust boundaries
+
+Scanned code is untrusted input, and so is everything the engines report about
+it.
+
+| Boundary | Control |
+| --- | --- |
+| Repository → analyzer | `/src` mounted read-only, `--cap-drop ALL`, `--security-opt no-new-privileges` |
+| Analyzer → network | `--network none` by default; opted into only by Semgrep, Trivy and the Sonar scanner, each with a comment saying why |
+| Findings → dashboard | DOM built with `createElement`/`textContent`; no `innerHTML` anywhere in `web/` |
+| Secrets → storage | gitleaks runs with `--redact`, so raw credentials never reach the database or a report |
+| HTTP API → host | The scan endpoint mounts arbitrary host paths and has no auth, so `serve` is loopback-only and refuses other interfaces without `--allow-remote` |
+
+## Adding an engine
+
+`Engine` is four methods: `purpose`, `plan`, `parse`, `applies`. The runner in
+`engines::run` handles pulling, mounting, the container invocation, exit codes
+and reading the report, so an implementation is mostly a parser. See
+[CONTRIBUTING.md](../CONTRIBUTING.md).
+
+The one piece of advice worth repeating: **parse from `serde_json::Value`, not
+generated structs.** These tools add fields between releases, and a scan should
+not fail because an analyzer started reporting something new.
