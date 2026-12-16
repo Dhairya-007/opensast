@@ -107,10 +107,7 @@ fn message_for(f: &Finding) -> String {
     let mut m = f.title.clone();
     if !f.also_reported_by.is_empty() {
         let others: Vec<&str> = f.also_reported_by.iter().map(|e| e.as_str()).collect();
-        m.push_str(&format!(
-            " (also reported by {})",
-            others.join(", ")
-        ));
+        m.push_str(&format!(" (also reported by {})", others.join(", ")));
     }
     if let Some(fix) = &f.remediation {
         m.push_str(&format!("\n\nFix: {fix}"));
@@ -163,7 +160,11 @@ pub fn html(scan: &Scan, findings: &[Finding]) -> String {
             also = also,
             title = escape(&f.title),
             rule = escape(&f.rule_id),
-            tags = if refs.is_empty() { String::new() } else { format!(r#"<div class="tags">{}</div>"#, refs.join("")) },
+            tags = if refs.is_empty() {
+                String::new()
+            } else {
+                format!(r#"<div class="tags">{}</div>"#, refs.join(""))
+            },
             desc = if f.description.trim().is_empty() || f.description.trim() == f.title.trim() {
                 String::new()
             } else {
@@ -178,7 +179,11 @@ pub fn html(scan: &Scan, findings: &[Finding]) -> String {
                 None => String::new(),
             },
             file = escape(&f.file),
-            line = if f.line > 0 { format!("<span class=\"ln\">:{}</span>", f.line) } else { String::new() },
+            line = if f.line > 0 {
+                format!("<span class=\"ln\">:{}</span>", f.line)
+            } else {
+                String::new()
+            },
         ));
     }
 
@@ -296,7 +301,10 @@ mod tests {
             finished_at: None,
             engines: vec!["semgrep".into()],
             languages: vec!["python".into()],
-            counts: Counts { critical: 1, ..Default::default() },
+            counts: Counts {
+                critical: 1,
+                ..Default::default()
+            },
             message: None,
         };
         (scan, vec![f])
@@ -308,11 +316,20 @@ mod tests {
         let v = sarif(&scan, &findings);
         assert_eq!(v["version"], "2.1.0");
         let run = &v["runs"][0];
-        assert_eq!(run["tool"]["driver"]["rules"][0]["id"], "python.lang.security.exec");
+        assert_eq!(
+            run["tool"]["driver"]["rules"][0]["id"],
+            "python.lang.security.exec"
+        );
         assert_eq!(run["results"][0]["level"], "error");
         assert_eq!(run["results"][0]["ruleIndex"], 0);
-        assert_eq!(run["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"], 42);
-        assert_eq!(run["tool"]["driver"]["rules"][0]["properties"]["security-severity"], "9.5");
+        assert_eq!(
+            run["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"],
+            42
+        );
+        assert_eq!(
+            run["tool"]["driver"]["rules"][0]["properties"]["security-severity"],
+            "9.5"
+        );
     }
 
     #[test]

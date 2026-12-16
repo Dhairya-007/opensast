@@ -498,9 +498,11 @@ mod tests {
     #[test]
     fn gitleaks_scans_history_only_when_a_repo_is_present() {
         let cfg = Config::default();
-        let mut survey = Survey::default();
+        let mut survey = Survey {
+            has_git: false,
+            ..Default::default()
+        };
 
-        survey.has_git = false;
         let plain = Gitleaks.plan(&cfg, &survey);
         assert!(plain.args.iter().any(|a| a == "--no-git"));
         assert!(plain.env.is_empty());

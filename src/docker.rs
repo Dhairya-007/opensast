@@ -91,7 +91,12 @@ pub async fn run_scanner(run: ContainerRun<'_>) -> Result<Output> {
 
     let mut args = argv(&["run", "--rm"]);
     // No reason for an analyzer to need extra kernel capabilities.
-    args.extend(argv(&["--cap-drop", "ALL", "--security-opt", "no-new-privileges"]));
+    args.extend(argv(&[
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+    ]));
     args.push("-v".into());
     args.push(format!("{}:/src:ro", source.display()));
     args.push("-v".into());

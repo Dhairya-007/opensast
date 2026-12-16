@@ -5,9 +5,27 @@ use walkdir::WalkDir;
 /// Directories that are never source and would otherwise dominate the counts
 /// (and make scans crawl).
 const SKIP_DIRS: &[&str] = &[
-    ".git", "node_modules", "target", "dist", "build", "vendor", ".venv", "venv",
-    "__pycache__", ".next", ".nuxt", "bin", "obj", ".gradle", ".idea", ".mypy_cache",
-    "Pods", "Library", "coverage", ".tox", "site-packages",
+    ".git",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    "bin",
+    "obj",
+    ".gradle",
+    ".idea",
+    ".mypy_cache",
+    "Pods",
+    "Library",
+    "coverage",
+    ".tox",
+    "site-packages",
 ];
 
 fn language_for(ext: &str) -> Option<&'static str> {

@@ -55,7 +55,7 @@ impl Store {
             status,
             ScanStatus::Passed | ScanStatus::Failed | ScanStatus::Error
         )
-        .then(|| crate::now());
+        .then(crate::now);
         c.execute(
             "UPDATE scans SET status=?2, message=COALESCE(?3, message),
              finished_at=COALESCE(?4, finished_at) WHERE id=?1",

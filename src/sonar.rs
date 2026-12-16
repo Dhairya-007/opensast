@@ -262,7 +262,12 @@ impl Sonar {
                     cfg.sonar_internal_url, cfg.sonar_network
                 )
             } else {
-                out.stderr.lines().rev().take(12).collect::<Vec<_>>().join("\n")
+                out.stderr
+                    .lines()
+                    .rev()
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join("\n")
             };
             bail!("sonar-scanner failed: {detail}");
         }
@@ -292,7 +297,9 @@ impl Sonar {
                 "FAILED" | "CANCELED" => {
                     bail!(
                         "SonarQube failed to process the analysis report: {}",
-                        v["task"]["errorMessage"].as_str().unwrap_or("no detail given")
+                        v["task"]["errorMessage"]
+                            .as_str()
+                            .unwrap_or("no detail given")
                     )
                 }
                 s => {
@@ -366,7 +373,10 @@ impl Sonar {
                 engine: EngineId::Sonar,
                 also_reported_by: vec![],
                 rule_id: h["ruleKey"].as_str().unwrap_or("hotspot").to_string(),
-                title: h["message"].as_str().unwrap_or("Security hotspot").to_string(),
+                title: h["message"]
+                    .as_str()
+                    .unwrap_or("Security hotspot")
+                    .to_string(),
                 description: "SonarQube flagged this as a security hotspot: security-sensitive \
                               code that needs a human to confirm it is used safely."
                     .into(),
@@ -398,7 +408,10 @@ fn issue_to_finding(i: &Value, project_key: &str) -> Finding {
         engine: EngineId::Sonar,
         also_reported_by: vec![],
         rule_id: i["rule"].as_str().unwrap_or("sonar").to_string(),
-        title: i["message"].as_str().unwrap_or("SonarQube issue").to_string(),
+        title: i["message"]
+            .as_str()
+            .unwrap_or("SonarQube issue")
+            .to_string(),
         description: String::new(),
         severity: sonar_severity(i),
         file: strip_component(i["component"].as_str().unwrap_or_default(), project_key),
@@ -453,10 +466,7 @@ fn parse_task_id(out_dir: &Path) -> Option<String> {
 fn random_password() -> String {
     // Not a secret-grade generator by itself, but this only guards a local
     // container and is stored in a 0600 file; uuid v4 is 122 bits of entropy.
-    format!(
-        "Os-{}",
-        uuid::Uuid::new_v4().simple().to_string()[..20].to_string()
-    )
+    format!("Os-{}", &uuid::Uuid::new_v4().simple().to_string()[..20])
 }
 
 #[cfg(test)]

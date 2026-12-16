@@ -109,7 +109,11 @@ pub async fn run(
     for id in req.engines.iter().filter(|e| **e != EngineId::Sonar) {
         let e = engines::engine(*id);
         if !e.applies(&survey) {
-            log(&format!("skipping {} (nothing applicable in this tree)", id.as_str())).await;
+            log(&format!(
+                "skipping {} (nothing applicable in this tree)",
+                id.as_str()
+            ))
+            .await;
             continue;
         }
         log(&format!("running {}", id.as_str())).await;
@@ -128,7 +132,12 @@ pub async fn run(
         });
         match attempt {
             Ok((found, _)) => {
-                log(&format!("{} reported {} finding(s)", id.as_str(), found.len())).await;
+                log(&format!(
+                    "{} reported {} finding(s)",
+                    id.as_str(),
+                    found.len()
+                ))
+                .await;
                 all.extend(found);
             }
             Err(err) => {
@@ -164,7 +173,9 @@ pub async fn run(
         }
     };
     let message = (!failures.is_empty()).then(|| failures.join("; "));
-    store.set_status(scan_id, status, message.as_deref()).await?;
+    store
+        .set_status(scan_id, status, message.as_deref())
+        .await?;
 
     // Caches can be large; the reports themselves are already in the database.
     let _ = std::fs::remove_dir_all(&out_dir);
@@ -192,7 +203,9 @@ async fn run_sonar(
     let key = project_key(project);
     sonar.ensure_project(&key, project).await?;
     sonar
-        .analyze(cfg, &key, source, out_dir, survey, |m| tracing::info!("{m}"))
+        .analyze(cfg, &key, source, out_dir, survey, |m| {
+            tracing::info!("{m}")
+        })
         .await?;
 
     let mut found = sonar.issues(cfg, &key).await?;
@@ -217,10 +230,24 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
                 if f.severity > existing.severity {
                     let loser = std::mem::replace(existing, f);
                     existing.also_reported_by = loser.also_reported_by;
-                    absorb(existing, loser.engine, loser.remediation, loser.description, loser.reference, loser.snippet);
+                    absorb(
+                        existing,
+                        loser.engine,
+                        loser.remediation,
+                        loser.description,
+                        loser.reference,
+                        loser.snippet,
+                    );
                 } else {
                     let engine = f.engine;
-                    absorb(existing, engine, f.remediation, f.description, f.reference, f.snippet);
+                    absorb(
+                        existing,
+                        engine,
+                        f.remediation,
+                        f.description,
+                        f.reference,
+                        f.snippet,
+                    );
                 }
             }
         }

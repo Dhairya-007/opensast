@@ -123,10 +123,7 @@ impl Finding {
 /// Strip engine-specific prefixes so `javasecurity:S2076`, `java.lang.security.s2076`
 /// and `S2076` land on the same key.
 fn normalize_rule(rule: &str) -> String {
-    let tail = rule
-        .rsplit(['.', ':', '/'])
-        .next()
-        .unwrap_or(rule);
+    let tail = rule.rsplit(['.', ':', '/']).next().unwrap_or(rule);
     tail.to_ascii_lowercase()
 }
 
@@ -277,13 +274,19 @@ mod tests {
 
     #[test]
     fn gate_blocks_on_critical() {
-        let c = Counts { critical: 1, ..Default::default() };
+        let c = Counts {
+            critical: 1,
+            ..Default::default()
+        };
         assert!(Gate::default().evaluate(&c).is_err());
     }
 
     #[test]
     fn gate_passes_when_clean() {
-        let c = Counts { medium: 4, ..Default::default() };
+        let c = Counts {
+            medium: 4,
+            ..Default::default()
+        };
         assert!(Gate::default().evaluate(&c).is_ok());
     }
 }

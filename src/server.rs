@@ -243,10 +243,7 @@ async fn create_scan(
     Ok((StatusCode::ACCEPTED, Json(Created { id })))
 }
 
-async fn get_scan(
-    State(st): State<AppState>,
-    AxPath(id): AxPath<String>,
-) -> ApiResult<Response> {
+async fn get_scan(State(st): State<AppState>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     match st.store.scan(&id).await? {
         Some(s) => Ok(Json(s).into_response()),
         None => Ok(not_found()),
@@ -281,14 +278,17 @@ async fn get_findings(
     };
     let mut findings = st.store.findings(&id).await?;
 
-    if let Some(sev) = f.severity.as_deref().filter(|s| !s.is_empty() && *s != "all") {
+    if let Some(sev) = f
+        .severity
+        .as_deref()
+        .filter(|s| !s.is_empty() && *s != "all")
+    {
         let want = crate::model::Severity::parse(sev);
         findings.retain(|x| x.severity == want);
     }
     if let Some(engine) = f.engine.as_deref().filter(|s| !s.is_empty() && *s != "all") {
         findings.retain(|x| {
-            x.engine.as_str() == engine
-                || x.also_reported_by.iter().any(|e| e.as_str() == engine)
+            x.engine.as_str() == engine || x.also_reported_by.iter().any(|e| e.as_str() == engine)
         });
     }
     if let Some(term) = f.q.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -335,10 +335,7 @@ async fn get_logs(
     Ok(Json(json!({ "cursor": cursor, "lines": lines })))
 }
 
-async fn get_sarif(
-    State(st): State<AppState>,
-    AxPath(id): AxPath<String>,
-) -> ApiResult<Response> {
+async fn get_sarif(State(st): State<AppState>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let Some(scan) = st.store.scan(&id).await? else {
         return Ok(not_found());
     };
@@ -354,10 +351,7 @@ async fn get_sarif(
         .into_response())
 }
 
-async fn get_html(
-    State(st): State<AppState>,
-    AxPath(id): AxPath<String>,
-) -> ApiResult<Response> {
+async fn get_html(State(st): State<AppState>, AxPath(id): AxPath<String>) -> ApiResult<Response> {
     let Some(scan) = st.store.scan(&id).await? else {
         return Ok(not_found());
     };
@@ -398,6 +392,9 @@ mod tests {
 
     #[test]
     fn dashboard_assets_are_embedded() {
-        assert!(WEB.get_file("index.html").is_some(), "web/index.html must be baked into the binary");
+        assert!(
+            WEB.get_file("index.html").is_some(),
+            "web/index.html must be baked into the binary"
+        );
     }
 }

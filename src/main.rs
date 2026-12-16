@@ -188,7 +188,9 @@ async fn real_main() -> Result<()> {
         }
 
         Command::Serve { bind, allow_remote } => {
-            let addr: SocketAddr = bind.parse().with_context(|| format!("bad address: {bind}"))?;
+            let addr: SocketAddr = bind
+                .parse()
+                .with_context(|| format!("bad address: {bind}"))?;
             if !addr.ip().is_loopback() && !allow_remote {
                 anyhow::bail!(
                     "refusing to bind {addr}. The API mounts host directories into containers, so \
@@ -236,7 +238,10 @@ async fn real_main() -> Result<()> {
             println!(
                 "scanning {} with {}",
                 canonical.display(),
-                ids.iter().map(|e| e.as_str()).collect::<Vec<_>>().join(", ")
+                ids.iter()
+                    .map(|e| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             );
 
             let req = ScanRequest {
@@ -321,7 +326,9 @@ async fn real_main() -> Result<()> {
         }
 
         Command::Engines => {
-            println!("SonarQube Community Edition provides the base analysis. These fill its gaps:\n");
+            println!(
+                "SonarQube Community Edition provides the base analysis. These fill its gaps:\n"
+            );
             for id in EngineId::all() {
                 let purpose = match id {
                     EngineId::Sonar => {
@@ -352,7 +359,10 @@ async fn real_main() -> Result<()> {
 
             let sonar = Sonar::new(&cfg);
             match sonar.status().await {
-                Ok(s) if s == "UP" => println!("  \x1b[32mok\x1b[0m    SonarQube is UP at {}", cfg.sonar_url),
+                Ok(s) if s == "UP" => println!(
+                    "  \x1b[32mok\x1b[0m    SonarQube is UP at {}",
+                    cfg.sonar_url
+                ),
                 Ok(s) => {
                     println!("  \x1b[33mwarn\x1b[0m  SonarQube status is {s} — still starting?");
                     problems += 1;
@@ -382,7 +392,9 @@ async fn real_main() -> Result<()> {
                 if docker::image_present(image).await {
                     println!("  \x1b[32mok\x1b[0m    {image}");
                 } else {
-                    println!("  \x1b[33mwarn\x1b[0m  {image} not pulled yet (will pull on first use)");
+                    println!(
+                        "  \x1b[33mwarn\x1b[0m  {image} not pulled yet (will pull on first use)"
+                    );
                 }
             }
 
@@ -466,7 +478,10 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
         }
     }
 
-    println!("\nscan id: {}  (opensast report {})", scan_row.id, scan_row.id);
+    println!(
+        "\nscan id: {}  (opensast report {})",
+        scan_row.id, scan_row.id
+    );
     if scan_row.status == ScanStatus::Error {
         println!("\x1b[31mthe scan did not complete cleanly\x1b[0m");
     }
@@ -488,8 +503,11 @@ mod tests {
     #[test]
     fn resolves_and_dedupes_engines() {
         let cfg = Config::default();
-        let ids = resolve_engines(Some(&["semgrep".into(), "semgrep".into(), "trivy".into()]), &cfg)
-            .unwrap();
+        let ids = resolve_engines(
+            Some(&["semgrep".into(), "semgrep".into(), "trivy".into()]),
+            &cfg,
+        )
+        .unwrap();
         assert_eq!(ids, vec![EngineId::Semgrep, EngineId::Trivy]);
     }
 
