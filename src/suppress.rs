@@ -11,7 +11,7 @@
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Rule {
+pub enum Matcher {
     /// Exactly one finding, by its stable fingerprint.
     Fingerprint(String),
     /// Every finding from a rule, e.g. `rule:generic.secrets.*`.
@@ -22,7 +22,7 @@ pub enum Rule {
 
 #[derive(Debug, Clone, Default)]
 pub struct Suppressions {
-    rules: Vec<Rule>,
+    rules: Vec<Matcher>,
 }
 
 impl Suppressions {
@@ -44,12 +44,12 @@ impl Suppressions {
                 continue;
             }
             let rule = match line.split_once(':') {
-                Some(("fingerprint", v)) => Rule::Fingerprint(v.trim().to_string()),
-                Some(("rule", v)) => Rule::RuleId(v.trim().to_string()),
-                Some(("path", v)) => Rule::Path(v.trim().to_string()),
+                Some(("fingerprint", v)) => Matcher::Fingerprint(v.trim().to_string()),
+                Some(("rule", v)) => Matcher::RuleId(v.trim().to_string()),
+                Some(("path", v)) => Matcher::Path(v.trim().to_string()),
                 // A bare line is the common case: treat it as a path pattern,
                 // which is what .gitignore trains people to expect.
-                _ => Rule::Path(line.to_string()),
+                _ => Matcher::Path(line.to_string()),
             };
             rules.push(rule);
         }
@@ -66,9 +66,9 @@ impl Suppressions {
 
     pub fn matches(&self, fingerprint: &str, rule_id: &str, file: &str) -> bool {
         self.rules.iter().any(|r| match r {
-            Rule::Fingerprint(fp) => fp == fingerprint,
-            Rule::RuleId(pat) => glob_match(pat, rule_id),
-            Rule::Path(pat) => glob_match(pat, file),
+            Matcher::Fingerprint(fp) => fp == fingerprint,
+            Matcher::RuleId(pat) => glob_match(pat, rule_id),
+            Matcher::Path(pat) => glob_match(pat, file),
         })
     }
 }
