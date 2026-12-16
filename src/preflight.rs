@@ -108,12 +108,10 @@ impl fmt::Display for Missing {
         if !self.steps.is_empty() {
             writeln!(f, "\n  To install it:")?;
             for step in &self.steps {
-                for (i, line) in step.lines().enumerate() {
-                    if i == 0 {
-                        writeln!(f, "    {line}")?;
-                    } else {
-                        writeln!(f, "    {line}")?;
-                    }
+                // A step may be several lines (a command plus a note); indent
+                // each the same so the block reads as one instruction.
+                for line in step.lines() {
+                    writeln!(f, "    {line}")?;
                 }
             }
         }
