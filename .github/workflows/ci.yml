@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features
+
+      # The suite is deliberately free of Docker and SonarQube dependencies, so
+      # it runs on a plain runner.
+      - name: Test
+        run: cargo test --all-features
+
+      - name: Build release
+        run: cargo build --release
+
+      - name: Smoke test the binary
+        run: |
+          ./target/release/opensast --version
+          ./target/release/opensast engines
+          # doctor reports problems rather than failing, so it must still exit 0
+          # on a runner with no Docker daemon.
+          ./target/release/opensast --home "$RUNNER_TEMP/opensast" doctor
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
