@@ -5,6 +5,7 @@ mod detect;
 mod docker;
 mod engines;
 mod model;
+mod precommit;
 mod report;
 mod scan;
 mod server;
@@ -117,8 +118,45 @@ enum Command {
     },
     /// Show what each engine contributes.
     Engines,
+    /// Check staged files for secrets before they enter history.
+    ///
+    /// Reads staged content rather than the working tree, so it checks exactly
+    /// what is about to be committed.
+    Precommit {
+        /// Repository root. Defaults to the working directory.
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Block the commit at this severity or worse.
+        #[arg(long, value_parser = ["critical", "high", "medium", "low"], default_value = "critical")]
+        fail_on: String,
+        /// Also run Semgrep. More thorough, but slower and needs network.
+        #[arg(long)]
+        semgrep: bool,
+    },
+    /// Install or remove the git pre-commit hook.
+    Hook {
+        #[command(subcommand)]
+        action: HookAction,
+    },
     /// Check that everything OpenSAST depends on is working.
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum HookAction {
+    /// Install the pre-commit hook into this repository.
+    Install {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Replace an existing hook that OpenSAST did not write.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Remove the hook.
+    Uninstall {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -382,6 +420,82 @@ async fn real_main() -> Result<()> {
                     id.as_str(),
                     purpose
                 );
+            }
+        }
+
+        Command::Precommit {
+            repo,
+            fail_on,
+            semgrep,
+        } => {
+            let threshold = Severity::parse(&fail_on);
+            let outcome = precommit::check(&cfg, &repo, threshold, semgrep, |m| {
+                eprintln!("opensast: {m}")
+            })
+            .await?;
+
+            if outcome.files_checked == 0 {
+                println!("opensast: nothing staged");
+                return Ok(());
+            }
+
+            if outcome.blocking.is_empty() {
+                let noted = outcome.findings.len();
+                println!(
+                    "opensast: {} file(s) checked, no {} findings{}",
+                    outcome.files_checked,
+                    threshold.as_str(),
+                    if noted > 0 {
+                        format!(" ({noted} below the threshold)")
+                    } else {
+                        String::new()
+                    }
+                );
+                return Ok(());
+            }
+
+            eprintln!(
+                "\n\x1b[31mopensast: commit blocked — {} finding(s) at {} or worse\x1b[0m\n",
+                outcome.blocking.len(),
+                threshold.as_str()
+            );
+            for f in &outcome.blocking {
+                eprintln!(
+                    "  \x1b[1m{}\x1b[0m {}:{}\n    {}",
+                    f.severity.as_str(),
+                    f.file,
+                    f.line,
+                    f.title
+                );
+                if let Some(fix) = &f.remediation {
+                    eprintln!("    \x1b[2m{fix}\x1b[0m");
+                }
+                eprintln!();
+            }
+            eprintln!(
+                "A committed secret is exposed even if a later commit removes it: rotate it rather\n\
+                 than only deleting it.\n\n\
+                 To record this as an accepted finding, add it to {} with a reason.\n\
+                 To bypass once: git commit --no-verify",
+                crate::suppress::Suppressions::FILENAME
+            );
+            std::process::exit(1);
+        }
+
+        Command::Hook { action } => {
+            match action {
+                HookAction::Install { repo, force } => {
+                    let path = precommit::install(&repo, force)?;
+                    println!("installed {}", path.display());
+                    println!("it runs `opensast precommit` on every commit; bypass once with --no-verify");
+                }
+                HookAction::Uninstall { repo } => {
+                    if precommit::uninstall(&repo)? {
+                        println!("hook removed");
+                    } else {
+                        println!("no hook installed");
+                    }
+                }
             }
         }
 

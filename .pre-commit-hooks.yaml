@@ -1,0 +1,30 @@
+# For users of the `pre-commit` framework (https://pre-commit.com).
+#
+#   repos:
+#     - repo: https://github.com/OWNER/opensast
+#       rev: v0.1.0
+#       hooks:
+#         - id: opensast-secrets
+#
+# This requires the `opensast` binary on PATH; the framework does not build it.
+# `opensast hook install` is the alternative if you do not use the framework.
+
+- id: opensast-secrets
+  name: OpenSAST — check staged content for secrets
+  description: >-
+    Blocks a commit containing credentials. Reads staged content rather than the
+    working tree, so it checks exactly what is about to enter history.
+  entry: opensast precommit
+  language: system
+  pass_filenames: false
+  stages: [pre-commit]
+
+- id: opensast-secrets-and-code
+  name: OpenSAST — secrets and Semgrep security rules
+  description: >-
+    Adds Semgrep's security rules to the secret check. More thorough, but slower
+    and needs network access to fetch rule packs.
+  entry: opensast precommit --semgrep
+  language: system
+  pass_filenames: false
+  stages: [pre-commit]
