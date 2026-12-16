@@ -35,14 +35,27 @@ fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
+/// Is the `docker` command on PATH at all?
+pub async fn cli_present() -> bool {
+    docker(&argv(&["--version"]))
+        .await
+        .map(|o| o.ok())
+        .unwrap_or(false)
+}
+
 /// The CLI being installed is not enough: the daemon has to be reachable, which
-/// is the failure people actually hit on a fresh machine.
+/// is the failure people actually hit on a fresh machine. The two cases need
+/// different advice, so they are reported separately.
 pub async fn daemon_ready() -> Result<()> {
+    let installed = cli_present().await;
+    if !installed {
+        bail!("{}", crate::preflight::docker_missing(false));
+    }
     let out = docker(&argv(&["info", "--format", "{{.ServerVersion}}"]))
         .await
-        .map_err(|_| anyhow!("`docker` was not found on PATH. Install Docker and retry."))?;
+        .map_err(|_| anyhow!("{}", crate::preflight::docker_missing(false)))?;
     if !out.ok() || out.stdout.trim().is_empty() {
-        bail!("the Docker daemon is not reachable. Start Docker Desktop (or `systemctl start docker`) and retry.");
+        bail!("{}", crate::preflight::docker_missing(true));
     }
     Ok(())
 }

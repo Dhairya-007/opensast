@@ -6,6 +6,7 @@ mod docker;
 mod engines;
 mod model;
 mod precommit;
+mod preflight;
 mod report;
 mod scan;
 mod server;
@@ -600,13 +601,17 @@ async fn real_main() -> Result<()> {
         Command::Doctor => {
             let mut problems = 0;
 
-            match docker::daemon_ready().await {
-                Ok(()) => println!("  \x1b[32mok\x1b[0m    Docker daemon reachable"),
-                Err(e) => {
-                    println!("  \x1b[31mfail\x1b[0m  {e}");
-                    problems += 1;
+            let docker_ok = match docker::daemon_ready().await {
+                Ok(()) => {
+                    println!("  \x1b[32mok\x1b[0m    Docker daemon reachable");
+                    true
                 }
-            }
+                Err(e) => {
+                    println!("  \x1b[31mfail\x1b[0m  {e}\n");
+                    problems += 1;
+                    false
+                }
+            };
 
             let sonar = Sonar::new(&cfg);
             match sonar.status().await {
@@ -618,9 +623,15 @@ async fn real_main() -> Result<()> {
                     println!("  \x1b[33mwarn\x1b[0m  SonarQube status is {s} — still starting?");
                     problems += 1;
                 }
+                Err(_) if !docker_ok => {
+                    println!(
+                        "  \x1b[2m....  SonarQube unreachable at {} — start Docker first\x1b[0m",
+                        cfg.sonar_url
+                    );
+                }
                 Err(_) => {
                     println!(
-                        "  \x1b[31mfail\x1b[0m  SonarQube unreachable at {} — run `opensast up`",
+                        "  \x1b[31mfail\x1b[0m  SonarQube unreachable at {} — run `opensast setup`",
                         cfg.sonar_url
                     );
                     problems += 1;
@@ -629,30 +640,45 @@ async fn real_main() -> Result<()> {
 
             if cfg.sonar_token.is_some() {
                 println!("  \x1b[32mok\x1b[0m    analysis token present");
-            } else {
-                println!("  \x1b[33mwarn\x1b[0m  no analysis token — run `opensast up`");
+            } else if docker_ok {
+                println!("  \x1b[33mwarn\x1b[0m  no analysis token — run `opensast setup`");
                 problems += 1;
+            } else {
+                // A token is minted against a running SonarQube, which needs
+                // Docker, so this is downstream of the real problem.
+                println!("  \x1b[2m....  analysis token: comes from `opensast setup`\x1b[0m");
             }
 
-            for image in [
-                &cfg.images.sonar_scanner,
-                &cfg.images.semgrep,
-                &cfg.images.gitleaks,
-                &cfg.images.trivy,
-            ] {
-                if docker::image_present(image).await {
-                    println!("  \x1b[32mok\x1b[0m    {image}");
-                } else {
-                    println!(
-                        "  \x1b[33mwarn\x1b[0m  {image} not pulled yet (will pull on first use)"
-                    );
+            // Without a daemon there is no way to know which images are
+            // present. Reporting them all as missing would be a guess stated
+            // as a fact, and the previous build did exactly that.
+            if docker_ok {
+                for image in [
+                    &cfg.images.sonar_scanner,
+                    &cfg.images.semgrep,
+                    &cfg.images.gitleaks,
+                    &cfg.images.trivy,
+                ] {
+                    if docker::image_present(image).await {
+                        println!("  \x1b[32mok\x1b[0m    {image}");
+                    } else {
+                        println!(
+                            "  \x1b[33mwarn\x1b[0m  {image} not downloaded yet (first scan fetches it)"
+                        );
+                    }
                 }
+            } else {
+                println!("  \x1b[2m....  analyzer images: cannot tell without Docker\x1b[0m");
             }
 
             if problems == 0 {
-                println!("\neverything looks good");
+                println!("\nEverything OpenSAST needs is in place. Try: opensast scan .");
+            } else if !docker_ok {
+                println!("\nInstall and start Docker, then run `opensast setup`.");
             } else {
-                println!("\n{problems} thing(s) need attention");
+                println!(
+                    "\n{problems} thing(s) need attention. `opensast setup` fixes most of them."
+                );
             }
         }
     }
