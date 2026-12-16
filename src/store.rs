@@ -19,6 +19,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
+        migrate(&conn).context("migrating the database")?;
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -246,6 +247,27 @@ impl Store {
     }
 }
 
+/// `CREATE TABLE IF NOT EXISTS` leaves an existing table untouched, so a column
+/// added in a later release never appears in a database created by an earlier
+/// one. Every new column has to be added here too, or upgrading breaks the
+/// install rather than the fresh case that tests cover.
+fn migrate(c: &Connection) -> Result<()> {
+    for (table, column, decl) in [("findings", "suppressed", "INTEGER NOT NULL DEFAULT 0")] {
+        if !has_column(c, table, column)? {
+            c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
+            tracing::info!("migrated: added {table}.{column}");
+        }
+    }
+    Ok(())
+}
+
+fn has_column(c: &Connection, table: &str, column: &str) -> Result<bool> {
+    // pragma_table_info takes the table name as a bound parameter, so this is
+    // not string-interpolating untrusted input into SQL.
+    let mut stmt = c.prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
+    Ok(stmt.exists(params![table, column])?)
+}
+
 fn counts_inner(c: &Connection, scan_id: &str) -> Result<Counts> {
     let mut stmt = c.prepare(
         "SELECT severity, COUNT(*) FROM findings
@@ -291,6 +313,60 @@ fn split(s: &str) -> Vec<String> {
         .filter(|p| !p.is_empty())
         .map(String::from)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reproduces the upgrade path: a database created before `suppressed`
+    /// existed must gain the column rather than fail every query.
+    #[test]
+    fn migrates_a_database_missing_a_later_column() {
+        let dir = std::env::temp_dir().join(format!("opensast-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Build the pre-migration shape by hand.
+        {
+            let c = Connection::open(dir.join("opensast.db")).unwrap();
+            c.execute_batch(
+                "CREATE TABLE findings (
+                    scan_id TEXT NOT NULL, fingerprint TEXT NOT NULL, engine TEXT NOT NULL,
+                    also TEXT NOT NULL DEFAULT '', rule_id TEXT NOT NULL, title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL,
+                    file TEXT NOT NULL, line INTEGER NOT NULL DEFAULT 0, end_line INTEGER,
+                    cwe TEXT NOT NULL DEFAULT '', owasp TEXT NOT NULL DEFAULT '',
+                    remediation TEXT, snippet TEXT, reference TEXT,
+                    PRIMARY KEY (scan_id, fingerprint));",
+            )
+            .unwrap();
+            assert!(!has_column(&c, "findings", "suppressed").unwrap());
+        }
+
+        // Opening through Store must repair it.
+        Store::open(&dir).unwrap();
+
+        let c = Connection::open(dir.join("opensast.db")).unwrap();
+        assert!(has_column(&c, "findings", "suppressed").unwrap());
+        // Re-opening must be a no-op rather than an error.
+        drop(c);
+        Store::open(&dir).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_database_already_has_every_column() {
+        let dir = std::env::temp_dir().join(format!("opensast-fresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        Store::open(&dir).unwrap();
+        let c = Connection::open(dir.join("opensast.db")).unwrap();
+        for col in ["suppressed", "fingerprint", "severity", "reference"] {
+            assert!(has_column(&c, "findings", col).unwrap(), "missing {col}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 const SCHEMA: &str = r#"
