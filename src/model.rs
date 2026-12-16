@@ -214,16 +214,6 @@ pub struct Gate {
     pub medium: Option<u32>,
 }
 
-impl Default for Gate {
-    fn default() -> Self {
-        Gate {
-            critical: Some(1),
-            high: Some(1),
-            medium: None,
-        }
-    }
-}
-
 impl Gate {
     pub fn evaluate(&self, c: &Counts) -> Result<(), String> {
         let checks = [
