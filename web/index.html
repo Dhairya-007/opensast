@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OpenSAST</title>
+<link rel="stylesheet" href="/styles.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13'>&#128737;</text></svg>">
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo" aria-hidden="true">&#9683;</span>
+    <div>
+      <h1>OpenSAST</h1>
+      <p>SonarQube Community Edition, Semgrep, gitleaks and Trivy in one place</p>
+    </div>
+  </div>
+  <div class="stack" id="stack" aria-live="polite">
+    <span class="dot unknown" id="stack-dot"></span>
+    <span id="stack-text">checking…</span>
+  </div>
+</header>
+
+<main>
+  <section class="panel" id="new-scan">
+    <h2>Scan a repository</h2>
+    <form id="scan-form">
+      <div class="field">
+        <label for="path">Path on this machine</label>
+        <input id="path" name="path" type="text" placeholder="~/code/my-service" required
+               autocomplete="off" spellcheck="false">
+        <small>A directory OpenSAST can read. It is mounted read-only.</small>
+      </div>
+      <div class="field">
+        <label for="project">Project name <span class="opt">optional</span></label>
+        <input id="project" name="project" type="text" placeholder="taken from the folder name"
+               autocomplete="off" spellcheck="false">
+      </div>
+      <fieldset class="engines">
+        <legend>Engines</legend>
+        <div id="engine-list" class="engine-list"></div>
+      </fieldset>
+      <button type="submit" id="scan-btn">Start scan</button>
+      <p class="error" id="scan-error" hidden></p>
+    </form>
+  </section>
+
+  <section class="panel" id="history">
+    <h2>Scans</h2>
+    <ul id="scan-list" class="scan-list"><li class="empty">No scans yet.</li></ul>
+  </section>
+
+  <section class="panel wide" id="results" hidden>
+    <div class="results-head">
+      <div>
+        <h2 id="result-title">Results</h2>
+        <p class="sub" id="result-sub"></p>
+      </div>
+      <div class="actions">
+        <a id="dl-html" class="btn ghost" target="_blank" rel="noopener">HTML report</a>
+        <a id="dl-sarif" class="btn ghost" download>SARIF</a>
+      </div>
+    </div>
+
+    <div class="stats" id="stats"></div>
+
+    <div class="log" id="log-wrap" hidden>
+      <div class="log-head"><span class="spinner" aria-hidden="true"></span> Running</div>
+      <pre id="log"></pre>
+    </div>
+
+    <div class="filters">
+      <input type="search" id="q" placeholder="Filter by rule, title or file" autocomplete="off">
+      <select id="f-sev" aria-label="Severity">
+        <option value="all">All severities</option>
+        <option value="critical">Critical</option>
+        <option value="high">High</option>
+        <option value="medium">Medium</option>
+        <option value="low">Low</option>
+        <option value="info">Info</option>
+      </select>
+      <select id="f-engine" aria-label="Engine">
+        <option value="all">All engines</option>
+        <option value="sonar">SonarQube</option>
+        <option value="semgrep">Semgrep</option>
+        <option value="gitleaks">gitleaks</option>
+        <option value="trivy">Trivy</option>
+      </select>
+      <label class="checkline"><input type="checkbox" id="f-new"> New only</label>
+    </div>
+
+    <div id="findings"></div>
+  </section>
+</main>
+
+<footer>
+  <p>Findings are mounted read-only and stored locally. Nothing is sent anywhere.</p>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>
