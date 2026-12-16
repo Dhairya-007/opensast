@@ -11,7 +11,7 @@ use std::path::Path;
 use crate::config::Config;
 use crate::detect::Survey;
 use crate::docker::{self, ContainerRun};
-use crate::model::{EngineId, Finding, Severity};
+use crate::model::{Category, EngineId, Finding, Severity};
 
 /// How to invoke one engine's container.
 pub struct Plan {
@@ -154,6 +154,7 @@ fn base(engine: EngineId, severity: Severity, file: String, line: u32) -> Findin
         snippet: None,
         reference: None,
         suppressed: false,
+        category: Category::Code,
     }
 }
 
@@ -246,6 +247,14 @@ impl Engine for Semgrep {
             f.snippet = extra["lines"].as_str().map(|s| s.trim_end().to_string());
             f.remediation = meta["fix"].as_str().map(String::from);
             f.reference = strings(meta.get("references")).into_iter().next();
+            let rule = f.rule_id.to_ascii_lowercase();
+            f.category = if rule.contains("secret") || rule.contains("hardcoded") {
+                Category::Secret
+            } else if rule.contains("dockerfile") || rule.contains("terraform") {
+                Category::Misconfig
+            } else {
+                Category::Code
+            };
             out.push(finish(f));
         }
         Ok(out)
@@ -333,6 +342,7 @@ impl Engine for Gitleaks {
             );
             // `--redact` means Match is already masked; safe to show.
             f.snippet = r["Match"].as_str().map(|s| s.trim().to_string());
+            f.category = Category::Secret;
             out.push(finish(f));
         }
         Ok(out)
@@ -412,6 +422,7 @@ impl Engine for Trivy {
                          affected part of {pkg}, and pin or replace it if it does."
                     )),
                 };
+                f.category = Category::Dependency;
                 out.push(finish(f));
             }
 
@@ -432,6 +443,7 @@ impl Engine for Trivy {
                     .to_string();
                 f.remediation = mis["Resolution"].as_str().map(String::from);
                 f.reference = mis["PrimaryURL"].as_str().map(String::from);
+                f.category = Category::Misconfig;
                 out.push(finish(f));
             }
         }
@@ -471,6 +483,7 @@ mod tests {
             "Match":"AKIA****************"}]"#;
         let f = Gitleaks.parse(raw).unwrap();
         assert_eq!(f[0].severity, Severity::Critical);
+        assert_eq!(f[0].category, Category::Secret);
         assert_eq!(f[0].file, "config/settings.py");
         assert_eq!(f[0].cwe, vec!["CWE-798"]);
         assert!(f[0].remediation.as_ref().unwrap().contains("Revoke"));
@@ -491,6 +504,8 @@ mod tests {
         let f = Trivy.parse(raw).unwrap();
         assert_eq!(f.len(), 2);
         assert_eq!(f[0].severity, Severity::High);
+        assert_eq!(f[0].category, Category::Dependency);
+        assert_eq!(f[1].category, Category::Misconfig);
         assert!(f[0].remediation.as_ref().unwrap().contains("4.17.21"));
         assert_eq!(f[1].file, "Dockerfile");
         assert_eq!(f[1].line, 1);

@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::model::{Counts, EngineId, Finding, Scan, ScanStatus, Severity};
+use crate::model::{Category, Counts, EngineId, Finding, Scan, ScanStatus, Severity};
 
 #[derive(Clone)]
 pub struct Store {
@@ -103,8 +103,9 @@ impl Store {
             let mut stmt = tx.prepare(
                 "INSERT OR REPLACE INTO findings
                  (scan_id, fingerprint, engine, also, rule_id, title, description, severity,
-                  file, line, end_line, cwe, owasp, remediation, snippet, reference, suppressed)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+                  file, line, end_line, cwe, owasp, remediation, snippet, reference, suppressed,
+                  category)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
             )?;
             for f in findings {
                 stmt.execute(params![
@@ -129,6 +130,7 @@ impl Store {
                     f.snippet,
                     f.reference,
                     f.suppressed,
+                    f.category.as_str(),
                 ])?;
             }
         }
@@ -140,7 +142,8 @@ impl Store {
         let c = self.conn.lock().await;
         let mut stmt = c.prepare(
             "SELECT fingerprint, engine, also, rule_id, title, description, severity, file,
-                    line, end_line, cwe, owasp, remediation, snippet, reference, suppressed
+                    line, end_line, cwe, owasp, remediation, snippet, reference, suppressed,
+                    category
              FROM findings WHERE scan_id=?1",
         )?;
         let mut out = stmt
@@ -168,6 +171,7 @@ impl Store {
                     snippet: r.get(13)?,
                     reference: r.get(14)?,
                     suppressed: r.get(15)?,
+                    category: Category::parse(&r.get::<_, String>(16)?),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -252,7 +256,10 @@ impl Store {
 /// one. Every new column has to be added here too, or upgrading breaks the
 /// install rather than the fresh case that tests cover.
 fn migrate(c: &Connection) -> Result<()> {
-    for (table, column, decl) in [("findings", "suppressed", "INTEGER NOT NULL DEFAULT 0")] {
+    for (table, column, decl) in [
+        ("findings", "suppressed", "INTEGER NOT NULL DEFAULT 0"),
+        ("findings", "category", "TEXT NOT NULL DEFAULT 'code'"),
+    ] {
         if !has_column(c, table, column)? {
             c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
             tracing::info!("migrated: added {table}.{column}");
@@ -315,6 +322,49 @@ fn split(s: &str) -> Vec<String> {
         .collect()
 }
 
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS scans (
+    id          TEXT PRIMARY KEY,
+    project     TEXT NOT NULL,
+    path        TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    started_at  TEXT NOT NULL,
+    finished_at TEXT,
+    engines     TEXT NOT NULL DEFAULT '',
+    languages   TEXT NOT NULL DEFAULT '',
+    message     TEXT
+);
+CREATE TABLE IF NOT EXISTS findings (
+    scan_id     TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    engine      TEXT NOT NULL,
+    also        TEXT NOT NULL DEFAULT '',
+    rule_id     TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    severity    TEXT NOT NULL,
+    file        TEXT NOT NULL,
+    line        INTEGER NOT NULL DEFAULT 0,
+    end_line    INTEGER,
+    cwe         TEXT NOT NULL DEFAULT '',
+    owasp       TEXT NOT NULL DEFAULT '',
+    remediation TEXT,
+    snippet     TEXT,
+    reference   TEXT,
+    suppressed  INTEGER NOT NULL DEFAULT 0,
+    category    TEXT NOT NULL DEFAULT 'code',
+    PRIMARY KEY (scan_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan_id);
+CREATE INDEX IF NOT EXISTS findings_fp ON findings(fingerprint);
+CREATE TABLE IF NOT EXISTS logs (
+    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+    at      TEXT NOT NULL,
+    line    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS logs_scan ON logs(scan_id);
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,51 +412,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         Store::open(&dir).unwrap();
         let c = Connection::open(dir.join("opensast.db")).unwrap();
-        for col in ["suppressed", "fingerprint", "severity", "reference"] {
+        for col in [
+            "suppressed",
+            "category",
+            "fingerprint",
+            "severity",
+            "reference",
+        ] {
             assert!(has_column(&c, "findings", col).unwrap(), "missing {col}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-
-const SCHEMA: &str = r#"
-CREATE TABLE IF NOT EXISTS scans (
-    id          TEXT PRIMARY KEY,
-    project     TEXT NOT NULL,
-    path        TEXT NOT NULL,
-    status      TEXT NOT NULL,
-    started_at  TEXT NOT NULL,
-    finished_at TEXT,
-    engines     TEXT NOT NULL DEFAULT '',
-    languages   TEXT NOT NULL DEFAULT '',
-    message     TEXT
-);
-CREATE TABLE IF NOT EXISTS findings (
-    scan_id     TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
-    fingerprint TEXT NOT NULL,
-    engine      TEXT NOT NULL,
-    also        TEXT NOT NULL DEFAULT '',
-    rule_id     TEXT NOT NULL,
-    title       TEXT NOT NULL,
-    description TEXT NOT NULL DEFAULT '',
-    severity    TEXT NOT NULL,
-    file        TEXT NOT NULL,
-    line        INTEGER NOT NULL DEFAULT 0,
-    end_line    INTEGER,
-    cwe         TEXT NOT NULL DEFAULT '',
-    owasp       TEXT NOT NULL DEFAULT '',
-    remediation TEXT,
-    snippet     TEXT,
-    reference   TEXT,
-    suppressed  INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (scan_id, fingerprint)
-);
-CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan_id);
-CREATE INDEX IF NOT EXISTS findings_fp ON findings(fingerprint);
-CREATE TABLE IF NOT EXISTS logs (
-    scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
-    at      TEXT NOT NULL,
-    line    TEXT NOT NULL
-);
-CREATE INDEX IF NOT EXISTS logs_scan ON logs(scan_id);
-"#;

@@ -291,6 +291,7 @@ mod tests {
             snippet: Some("exec(q)".into()),
             reference: Some("https://example.test/r".into()),
             suppressed: false,
+            category: crate::model::Category::Secret,
         };
         f.compute_fingerprint();
         let scan = Scan {

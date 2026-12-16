@@ -68,6 +68,24 @@ Three deliberate choices:
 Fingerprints are stable across runs, which is what makes `is_new` and
 `fingerprint:` suppressions work.
 
+### Why fingerprints alone are not enough
+
+Including the rule ID means fingerprint matching almost never correlates *across*
+engines, because engines do not share rule IDs. SonarQube reports a committed
+private key as `secrets:S6706`; gitleaks reports it as `private-key`. Nothing
+links them, so running four engines produced four rows for one credential — the
+exact duplication the merge step exists to remove.
+
+So findings also carry a **category** (secret, dependency, misconfiguration,
+code), assigned per engine from its rule namespace. For secrets, location is a
+reliable second key: one line holds one credential, so two engines reporting a
+secret within a line of each other are reporting the same one. Correlating on
+`(file, line ±1, category == Secret)` collapsed 10 rows to 4 on the test fixture.
+
+This is deliberately **not** applied to other categories. A lockfile legitimately
+carries dozens of distinct CVEs at the same location, and collapsing those would
+hide real findings. There is a test asserting exactly that.
+
 ## Severity
 
 Four engines, four scales, normalized to five levels. The mappings are not

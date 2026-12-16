@@ -74,6 +74,42 @@ impl EngineId {
     }
 }
 
+/// What kind of problem a finding describes. Engines never share rule IDs, so
+/// this is what makes cross-engine correlation possible at all.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Category {
+    /// A committed credential.
+    Secret,
+    /// A known-vulnerable dependency.
+    Dependency,
+    /// Insecure configuration rather than code.
+    Misconfig,
+    /// Everything else: injection, traversal, weak crypto, and so on.
+    #[default]
+    Code,
+}
+
+impl Category {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Category::Secret => "secret",
+            Category::Dependency => "dependency",
+            Category::Misconfig => "misconfig",
+            Category::Code => "code",
+        }
+    }
+
+    pub fn parse(s: &str) -> Category {
+        match s {
+            "secret" => Category::Secret,
+            "dependency" => Category::Dependency,
+            "misconfig" => Category::Misconfig,
+            _ => Category::Code,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Finding {
     /// Stable across runs: same issue in the same place keeps the same id.
@@ -107,6 +143,8 @@ pub struct Finding {
     /// accepted backlog stays visible instead of vanishing.
     #[serde(default)]
     pub suppressed: bool,
+    #[serde(default)]
+    pub category: Category,
 }
 
 impl Finding {
@@ -275,6 +313,7 @@ mod tests {
             snippet: None,
             reference: None,
             suppressed: false,
+            category: Category::Code,
         };
         f.compute_fingerprint();
         f

@@ -10,7 +10,7 @@ use crate::config::Config;
 use crate::detect::{self, Survey};
 use crate::docker;
 use crate::engines;
-use crate::model::{Counts, EngineId, Finding, Scan, ScanStatus};
+use crate::model::{Category, Counts, EngineId, Finding, Scan, ScanStatus};
 use crate::sonar::Sonar;
 use crate::store::Store;
 use crate::suppress::Suppressions;
@@ -268,6 +268,7 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
         }
     }
     let mut out: Vec<Finding> = by_fp.into_values().collect();
+    correlate_secrets(&mut out);
     out.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
@@ -275,6 +276,63 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
             .then(a.line.cmp(&b.line))
     });
     out
+}
+
+/// Collapses secrets that different engines found in the same place.
+///
+/// Fingerprints include the rule id, and engines never agree on rule ids —
+/// SonarQube calls a committed private key `secrets:S6706` while gitleaks calls
+/// it `private-key` — so fingerprint matching alone almost never correlates
+/// across engines, which is the whole point of running more than one.
+///
+/// For secrets specifically, location is a reliable key: one line holds one
+/// credential, so two engines reporting a secret within a line of each other are
+/// reporting the same credential. This is deliberately *not* applied to other
+/// categories — several distinct CVEs legitimately share one line of a lockfile,
+/// and collapsing those would hide real findings.
+fn correlate_secrets(findings: &mut Vec<Finding>) {
+    let mut keep: Vec<Finding> = Vec::with_capacity(findings.len());
+
+    for f in std::mem::take(findings) {
+        if f.category != Category::Secret || f.line == 0 {
+            keep.push(f);
+            continue;
+        }
+        // Allow a line of slack: engines disagree on whether a multi-line
+        // credential starts at its header or its first content line.
+        let existing = keep.iter_mut().find(|k| {
+            k.category == Category::Secret && k.file == f.file && k.line.abs_diff(f.line) <= 1
+        });
+        match existing {
+            Some(k) => {
+                if f.severity > k.severity {
+                    let loser = std::mem::replace(k, f);
+                    k.also_reported_by = loser.also_reported_by;
+                    absorb(
+                        k,
+                        loser.engine,
+                        loser.remediation,
+                        loser.description,
+                        loser.reference,
+                        loser.snippet,
+                    );
+                } else {
+                    let engine = f.engine;
+                    absorb(
+                        k,
+                        engine,
+                        f.remediation,
+                        f.description,
+                        f.reference,
+                        f.snippet,
+                    );
+                }
+            }
+            None => keep.push(f),
+        }
+    }
+
+    *findings = keep;
 }
 
 /// Marks findings matching `.opensast-ignore`. Returns how many were marked.
@@ -374,6 +432,83 @@ mod tests {
     use super::*;
     use crate::model::Severity;
 
+    fn secret(engine: EngineId, sev: Severity, file: &str, line: u32, rule: &str) -> Finding {
+        let mut x = f(engine, sev, rule);
+        x.category = Category::Secret;
+        x.file = file.into();
+        x.line = line;
+        x.rule_id = rule.into();
+        x.fingerprint = format!("{rule}-{line}");
+        x
+    }
+
+    #[test]
+    fn co_located_secrets_from_different_engines_collapse() {
+        // The real case: SonarQube and gitleaks reporting one private key, each
+        // under its own rule id and one line apart.
+        let mut findings = vec![
+            secret(
+                EngineId::Sonar,
+                Severity::Critical,
+                "config.py",
+                23,
+                "secrets:S6706",
+            ),
+            secret(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                "config.py",
+                22,
+                "private-key",
+            ),
+        ];
+        correlate_secrets(&mut findings);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].also_reported_by.len() == 1);
+    }
+
+    #[test]
+    fn distinct_secrets_in_one_file_stay_separate() {
+        let mut findings = vec![
+            secret(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                "config.py",
+                11,
+                "aws-token",
+            ),
+            secret(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                "config.py",
+                16,
+                "stripe-token",
+            ),
+        ];
+        correlate_secrets(&mut findings);
+        assert_eq!(
+            findings.len(),
+            2,
+            "different lines are different credentials"
+        );
+    }
+
+    #[test]
+    fn dependency_findings_on_one_line_are_never_collapsed() {
+        // A lockfile legitimately carries many CVEs at the same location;
+        // collapsing them would hide real findings.
+        let mut a = f(EngineId::Trivy, Severity::High, "cve-1");
+        let mut b = f(EngineId::Trivy, Severity::High, "cve-2");
+        for x in [&mut a, &mut b] {
+            x.category = Category::Dependency;
+            x.file = "requirements.txt".into();
+            x.line = 0;
+        }
+        let mut findings = vec![a, b];
+        correlate_secrets(&mut findings);
+        assert_eq!(findings.len(), 2);
+    }
+
     fn f(engine: EngineId, sev: Severity, fp: &str) -> Finding {
         Finding {
             fingerprint: fp.into(),
@@ -392,6 +527,7 @@ mod tests {
             snippet: None,
             reference: None,
             suppressed: false,
+            category: Category::Code,
         }
     }
 

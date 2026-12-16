@@ -13,7 +13,7 @@ use std::time::Duration;
 use crate::config::Config;
 use crate::detect::Survey;
 use crate::docker::{self, ContainerRun};
-use crate::model::{EngineId, Finding, Severity};
+use crate::model::{Category, EngineId, Finding, Severity};
 
 pub struct Sonar {
     base: String,
@@ -422,6 +422,7 @@ impl Sonar {
                 snippet: None,
                 reference: None,
                 suppressed: false,
+                category: Category::Code,
             };
             f.compute_fingerprint();
             out.push(f);
@@ -455,6 +456,7 @@ fn issue_to_finding(i: &Value, project_key: &str) -> Finding {
         snippet: None,
         reference: None,
         suppressed: false,
+        category: categorize(i["rule"].as_str().unwrap_or_default()),
     };
     if let Some(effort) = i["effort"].as_str() {
         f.remediation = Some(format!("SonarQube estimates about {effort} to fix."));
@@ -475,6 +477,17 @@ fn sonar_severity(i: &Value) -> Severity {
         }
     }
     Severity::parse(i["severity"].as_str().unwrap_or("INFO"))
+}
+
+/// SonarQube encodes the rule's domain in its repository prefix.
+fn categorize(rule: &str) -> Category {
+    match rule.split(':').next().unwrap_or_default() {
+        "secrets" => Category::Secret,
+        "docker" | "kubernetes" | "terraform" | "cloudformation" | "azureresourcemanager" => {
+            Category::Misconfig
+        }
+        _ => Category::Code,
+    }
 }
 
 /// Reads the `valid` flag out of an `/api/authentication/validate` response.
@@ -509,6 +522,14 @@ fn random_password() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn categorizes_by_rule_repository() {
+        assert_eq!(categorize("secrets:S6706"), Category::Secret);
+        assert_eq!(categorize("docker:S6470"), Category::Misconfig);
+        assert_eq!(categorize("python:S4502"), Category::Code);
+        assert_eq!(categorize(""), Category::Code);
+    }
 
     #[test]
     fn validate_response_is_read_from_the_body_not_the_status() {

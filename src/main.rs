@@ -161,7 +161,11 @@ enum HookAction {
 
 #[tokio::main]
 async fn main() {
+    // Logs go to stderr, never stdout: `scan --json` and `report` write
+    // machine-readable output to stdout, and an interleaved log line makes it
+    // unparseable.
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("OPENSAST_LOG")
                 .unwrap_or_else(|_| "opensast=info,tower_http=warn".into()),
@@ -287,14 +291,16 @@ async fn real_main() -> Result<()> {
             });
             let ids = resolve_engines(chosen.as_deref(), &cfg)?;
 
-            println!(
-                "scanning {} with {}",
-                canonical.display(),
-                ids.iter()
-                    .map(|e| e.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+            if !json {
+                println!(
+                    "scanning {} with {}",
+                    canonical.display(),
+                    ids.iter()
+                        .map(|e| e.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
 
             let req = ScanRequest {
                 project: project.clone(),

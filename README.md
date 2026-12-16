@@ -32,14 +32,20 @@ one result set, one quality gate.
 
 ## What it does on top of just running four tools
 
-- **Cross-engine deduplication.** The same vulnerability found by SonarQube and
-  Semgrep collapses into one row. Fingerprints ignore the engine and the exact
-  line, so `javasecurity:S2076` and `java.lang.security.s2076` match.
+- **Cross-engine correlation.** Engines never agree on rule IDs — SonarQube calls
+  a committed private key `secrets:S6706`, gitleaks calls it `private-key` — so
+  OpenSAST correlates on what they do agree about. Fingerprints ignore the engine
+  and bucket the line, which catches shared rule families
+  (`javasecurity:S2076` ≡ `java.lang.security.s2076`); for secrets, where one line
+  holds one credential, co-location is the key. Scanning the test fixture, that
+  turns 10 duplicate secret rows into 4 — one per real credential.
 - **Corroboration is surfaced.** When two engines independently flag the same
   thing, it is marked. That is a strong signal and worth triaging first.
 - **New vs. existing.** Findings are compared against earlier scans of the same
   project, so you can see what *this* change introduced rather than drowning in
   the backlog.
+- **Findings are categorized** as secret, dependency, misconfiguration or code,
+  which is what makes correlation across differently-named rules possible.
 - **One severity scale.** Four engines, four different scales, normalized to
   five levels. Semgrep rules with high impact *and* high confidence get promoted;
   Sonar's newer per-quality `impacts` are preferred over the legacy severity.
