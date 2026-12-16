@@ -96,7 +96,7 @@ mod tests {
 
     #[test]
     fn finds_languages_and_skips_vendor_dirs() {
-        let dir = std::env::temp_dir().join(format!("palisade-detect-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("opensast-detect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::create_dir_all(dir.join("node_modules")).unwrap();

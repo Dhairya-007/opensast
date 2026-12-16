@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use crate::model::Gate;
 
-/// Everything Palisade needs to know that is not per-scan. Persisted as JSON in
-/// the state directory so `palisade up` and `palisade serve` agree on the token.
+/// Everything OpenSAST needs to know that is not per-scan. Persisted as JSON in
+/// the state directory so `opensast up` and `opensast serve` agree on the token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Where SonarQube Community Edition is reachable.
     pub sonar_url: String,
-    /// Generated on first `palisade up`; never the admin password.
+    /// Generated on first `opensast up`; never the admin password.
     #[serde(default)]
     pub sonar_token: Option<String>,
     /// Replaces the default `admin` password, which SonarQube forces you to change.
@@ -113,13 +113,13 @@ impl Config {
     }
 }
 
-/// `$PALISADE_HOME`, else `.palisade` next to the working directory.
+/// `$OPENSAST_HOME`, else `.opensast` next to the working directory.
 pub fn state_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
         return p;
     }
-    if let Ok(p) = std::env::var("PALISADE_HOME") {
+    if let Ok(p) = std::env::var("OPENSAST_HOME") {
         return PathBuf::from(p);
     }
-    PathBuf::from(".palisade")
+    PathBuf::from(".opensast")
 }

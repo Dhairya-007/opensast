@@ -14,7 +14,7 @@ pub struct Store {
 impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
-        let conn = Connection::open(dir.join("palisade.db")).context("opening database")?;
+        let conn = Connection::open(dir.join("opensast.db")).context("opening database")?;
         // WAL lets the dashboard read while a scan is writing.
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
