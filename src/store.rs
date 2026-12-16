@@ -20,6 +20,10 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
         migrate(&conn).context("migrating the database")?;
+        let orphaned = recover_interrupted(&conn).context("recovering interrupted scans")?;
+        if orphaned > 0 {
+            tracing::warn!("marked {orphaned} interrupted scan(s) as failed");
+        }
         Ok(Store {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -251,6 +255,22 @@ impl Store {
     }
 }
 
+/// A scan only moves out of `running` when the process that started it says so,
+/// so one killed mid-scan stays `running` forever and the dashboard spins on it
+/// indefinitely. Nothing can still be running at startup, because the only thing
+/// that could be running it is this process, which has just begun.
+fn recover_interrupted(c: &Connection) -> Result<usize> {
+    let n = c.execute(
+        "UPDATE scans
+         SET status = 'error',
+             finished_at = COALESCE(finished_at, ?1),
+             message = COALESCE(message, 'interrupted: the process running this scan exited before it finished')
+         WHERE status IN ('running', 'queued')",
+        params![crate::now()],
+    )?;
+    Ok(n)
+}
+
 /// `CREATE TABLE IF NOT EXISTS` leaves an existing table untouched, so a column
 /// added in a later release never appears in a database created by an earlier
 /// one. Every new column has to be added here too, or upgrading breaks the
@@ -402,6 +422,58 @@ mod tests {
         // Re-opening must be a no-op rather than an error.
         drop(c);
         Store::open(&dir).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interrupted_scans_do_not_stay_running_forever() {
+        let dir = std::env::temp_dir().join(format!("opensast-orphan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let store = Store::open(&dir).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            for (id, status) in [
+                ("a", ScanStatus::Running),
+                ("b", ScanStatus::Queued),
+                ("c", ScanStatus::Passed),
+            ] {
+                let scan = Scan {
+                    id: id.into(),
+                    project: "p".into(),
+                    path: "/tmp".into(),
+                    status,
+                    started_at: crate::now(),
+                    finished_at: None,
+                    engines: vec![],
+                    languages: vec![],
+                    counts: Counts::default(),
+                    message: None,
+                };
+                store.create_scan(&scan).await.unwrap();
+            }
+        });
+        drop(store);
+
+        // Re-opening stands in for a restart after the process was killed.
+        let store = Store::open(&dir).unwrap();
+        rt.block_on(async {
+            let a = store.scan("a").await.unwrap().unwrap();
+            assert_eq!(a.status, ScanStatus::Error);
+            assert!(a.message.unwrap().contains("interrupted"));
+            assert!(a.finished_at.is_some());
+
+            assert_eq!(
+                store.scan("b").await.unwrap().unwrap().status,
+                ScanStatus::Error
+            );
+            // A finished scan must not be touched.
+            assert_eq!(
+                store.scan("c").await.unwrap().unwrap().status,
+                ScanStatus::Passed
+            );
+        });
 
         let _ = std::fs::remove_dir_all(&dir);
     }
