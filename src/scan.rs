@@ -268,14 +268,29 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
         }
     }
     let mut out: Vec<Finding> = by_fp.into_values().collect();
+
+    // Order before correlating, not after. correlate_secrets keeps one finding
+    // of each co-located pair and discards the other, so the survivor's
+    // fingerprint depends on the order it sees. Reading that order straight out
+    // of a HashMap made it vary between runs, which reported findings as newly
+    // introduced and resolved on identical code.
+    sort_findings(&mut out);
     correlate_secrets(&mut out);
+    sort_findings(&mut out);
+    out
+}
+
+/// A total order: every tiebreak is resolved, so the same findings always come
+/// out in the same sequence whatever order the engines produced them in.
+fn sort_findings(out: &mut [Finding]) {
     out.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
             .then(a.file.cmp(&b.file))
             .then(a.line.cmp(&b.line))
+            .then(a.rule_id.cmp(&b.rule_id))
+            .then(a.fingerprint.cmp(&b.fingerprint))
     });
-    out
 }
 
 /// Collapses secrets that different engines found in the same place.
@@ -440,6 +455,52 @@ mod tests {
         x.rule_id = rule.into();
         x.fingerprint = format!("{rule}-{line}");
         x
+    }
+
+    #[test]
+    fn merging_is_order_independent() {
+        // The engines finish in whatever order they finish in, and findings
+        // used to come out of a HashMap, so identical input could produce a
+        // different surviving fingerprint each run. That showed up as findings
+        // appearing and disappearing between scans of unchanged code.
+        let build = || {
+            vec![
+                secret(
+                    EngineId::Sonar,
+                    Severity::Critical,
+                    "config.py",
+                    12,
+                    "secrets:S6689",
+                ),
+                secret(
+                    EngineId::Gitleaks,
+                    Severity::Critical,
+                    "config.py",
+                    12,
+                    "aws-token",
+                ),
+                secret(
+                    EngineId::Semgrep,
+                    Severity::Critical,
+                    "config.py",
+                    13,
+                    "generic-secret",
+                ),
+                f(EngineId::Trivy, Severity::High, "cve-1"),
+                f(EngineId::Semgrep, Severity::Medium, "rule-x"),
+            ]
+        };
+
+        let forward: Vec<String> = merge(build()).into_iter().map(|x| x.fingerprint).collect();
+        let mut reversed = build();
+        reversed.reverse();
+        let backward: Vec<String> = merge(reversed).into_iter().map(|x| x.fingerprint).collect();
+        let mut rotated = build();
+        rotated.rotate_left(2);
+        let rotated: Vec<String> = merge(rotated).into_iter().map(|x| x.fingerprint).collect();
+
+        assert_eq!(forward, backward, "reversing the input changed the result");
+        assert_eq!(forward, rotated, "rotating the input changed the result");
     }
 
     #[test]
