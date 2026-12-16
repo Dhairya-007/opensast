@@ -101,7 +101,12 @@ impl Sonar {
 
     /// Idempotent: changes the default password if it is still in place, then
     /// mints an analysis token. Safe to call on every `up`.
-    pub async fn provision(&mut self, cfg: &mut Config, log: impl Fn(&str)) -> Result<()> {
+    pub async fn provision(
+        &mut self,
+        cfg: &mut Config,
+        dir: &Path,
+        log: impl Fn(&str),
+    ) -> Result<()> {
         if cfg.sonar_token.is_some() && self.token_works().await {
             log("existing analysis token still valid");
             return Ok(());
@@ -138,6 +143,14 @@ impl Sonar {
                     );
                 }
                 admin_pass = password.clone();
+                // Persist before doing anything else. The password on the
+                // server has already changed; if the process stops here without
+                // writing it down, the instance is unreachable and has to be
+                // rebuilt from scratch.
+                cfg.save(dir).context(
+                    "the SonarQube admin password was changed but could not be saved to disk",
+                )?;
+                log("saved the new admin password");
             } else {
                 bail!(
                     "cannot authenticate to SonarQube as admin. If you set the password by hand, \
@@ -154,9 +167,17 @@ impl Sonar {
             .send()
             .await?;
         if !res.status().is_success() {
+            let status = res.status();
+            let body = res.text().await.unwrap_or_default();
             bail!(
-                "could not generate an analysis token: {}",
-                res.text().await.unwrap_or_default()
+                "could not generate an analysis token (HTTP {status}): {}",
+                if body.trim().is_empty() {
+                    "no detail returned. A 401 here usually means the stored admin password is \
+                     out of step with the server; `opensast down --volumes` resets it."
+                        .to_string()
+                } else {
+                    body
+                }
             );
         }
         let v: Value = res.json().await?;
@@ -170,22 +191,29 @@ impl Sonar {
         Ok(())
     }
 
+    /// `/api/authentication/validate` answers **200 with `{"valid": false}`** for
+    /// wrong credentials rather than 401, so the status code carries no
+    /// information. Only the body does.
     async fn login_works(&self, user: &str, pass: &str) -> bool {
-        self.post_as("/api/authentication/validate", user, pass)
+        match self
+            .post_as("/api/authentication/validate", user, pass)
             .send()
             .await
-            .ok()
-            .and_then(|r| r.status().is_success().then_some(()))
-            .is_some()
+        {
+            Ok(r) => match r.json::<Value>().await {
+                Ok(v) => is_valid(&v),
+                Err(_) => false,
+            },
+            Err(_) => false,
+        }
     }
 
     async fn token_works(&self) -> bool {
         match self.get("/api/authentication/validate").send().await {
-            Ok(r) => r
-                .json::<Value>()
-                .await
-                .map(|v| v["valid"].as_bool().unwrap_or(false))
-                .unwrap_or(false),
+            Ok(r) => match r.json::<Value>().await {
+                Ok(v) => is_valid(&v),
+                Err(_) => false,
+            },
             Err(_) => false,
         }
     }
@@ -449,6 +477,13 @@ fn sonar_severity(i: &Value) -> Severity {
     Severity::parse(i["severity"].as_str().unwrap_or("INFO"))
 }
 
+/// Reads the `valid` flag out of an `/api/authentication/validate` response.
+/// Absent or non-boolean means not authenticated: this must never default to
+/// true, or a wrong password is read as a working one.
+fn is_valid(body: &Value) -> bool {
+    body["valid"].as_bool().unwrap_or(false)
+}
+
 /// Components are reported as `projectKey:path/to/file`.
 fn strip_component(component: &str, project_key: &str) -> String {
     component
@@ -474,6 +509,19 @@ fn random_password() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_response_is_read_from_the_body_not_the_status() {
+        // SonarQube answers 200 with valid:false for a wrong password. Treating
+        // the 200 as success skipped the password change entirely and then
+        // authenticated with a password that was never set.
+        assert!(is_valid(&serde_json::json!({ "valid": true })));
+        assert!(!is_valid(&serde_json::json!({ "valid": false })));
+        // Anything unexpected must read as "not authenticated".
+        assert!(!is_valid(&serde_json::json!({})));
+        assert!(!is_valid(&serde_json::json!({ "valid": "true" })));
+        assert!(!is_valid(&Value::Null));
+    }
 
     #[test]
     fn maps_component_to_relative_path() {

@@ -199,7 +199,9 @@ async fn real_main() -> Result<()> {
                 .await?;
 
             let mut sonar = Sonar::new(&cfg);
-            sonar.provision(&mut cfg, |m| println!("  {m}")).await?;
+            sonar
+                .provision(&mut cfg, &dir, |m| println!("  {m}"))
+                .await?;
             cfg.save(&dir)?;
 
             println!("\nSonarQube  {}", cfg.sonar_url);
