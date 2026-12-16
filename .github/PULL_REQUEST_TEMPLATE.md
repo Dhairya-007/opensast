@@ -1,3 +1,5 @@
+<!-- Before merging, run docs/release-protocol.md. -->
+
 ## What this changes
 
 <!-- And why. The diff already shows what; explain the reason it is not obvious. -->
@@ -9,6 +11,9 @@
 - [ ] `cargo test` passes
 - [ ] `cargo clippy --all-targets` is clean
 - [ ] `cargo fmt --check` is clean
+- [ ] `cargo audit` reports no vulnerabilities
+- [ ] `opensast scan .` passes its own quality gate
+- [ ] Any absolute security claim in README.md / SECURITY.md is still true of the code
 - [ ] Ran against `testdata/vulnerable/` and checked the output
 - [ ] Ran a scan against a real repository
 

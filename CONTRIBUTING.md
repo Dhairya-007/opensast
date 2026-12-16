@@ -58,6 +58,11 @@ should fail before a user does.
   matters and is tested.
 - **Do not log secrets.** gitleaks runs with `--redact` for this reason.
 
+## Before a merge or a release
+
+Follow [docs/release-protocol.md](docs/release-protocol.md). Every step in it
+has caught a real defect in this repository, and the list says which.
+
 ## Commits and pull requests
 
 Conventional commits (`feat:`, `fix:`, `docs:`, `chore:`, `test:`). Explain *why*
