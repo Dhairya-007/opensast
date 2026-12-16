@@ -1,0 +1,64 @@
+# SonarQube Community Edition plus its database.
+#
+# Started by `opensast up`, which also waits for the server to become ready and
+# provisions an analysis token. The Compose project name is pinned to `opensast`
+# so the network is predictably `opensast_default` — that is the network the
+# scanner container joins to reach the server.
+name: opensast
+
+services:
+  sonarqube:
+    image: sonarqube:community
+    container_name: opensast-sonarqube
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://db:5432/sonar
+      SONAR_JDBC_USERNAME: sonar
+      SONAR_JDBC_PASSWORD: sonar
+      # Elasticsearch refuses to start as root in some environments; this is the
+      # documented switch for running SonarQube in a container without tuning
+      # the host kernel.
+      SONAR_ES_BOOTSTRAP_CHECKS_DISABLE: "true"
+    ports:
+      # Loopback only: the dashboard is not meant to be reachable from the
+      # network. Change deliberately if you are deploying it for a team.
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - sonar_data:/opt/sonarqube/data
+      - sonar_logs:/opt/sonarqube/logs
+      - sonar_extensions:/opt/sonarqube/extensions
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9000/api/system/status | grep -q '\"UP\"' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 40
+      start_period: 90s
+    restart: unless-stopped
+
+  db:
+    image: postgres:16-alpine
+    container_name: opensast-db
+    environment:
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD: sonar
+      POSTGRES_DB: sonar
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sonar"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+volumes:
+  sonar_data:
+  sonar_logs:
+  sonar_extensions:
+  pg_data:
