@@ -34,7 +34,11 @@ services:
         soft: 65536
         hard: 65536
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://localhost:9000/api/system/status | grep -q '\"UP\"' || exit 1"]
+      # The image ships curl, not wget. Using wget here marks a perfectly
+      # healthy SonarQube as unhealthy forever, which is worse than no check.
+      test:
+        - CMD-SHELL
+        - curl -sf http://localhost:9000/api/system/status | grep -q '"UP"' || exit 1
       interval: 15s
       timeout: 5s
       retries: 40
