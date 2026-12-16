@@ -8,8 +8,21 @@ use crate::model::Gate;
 /// the state directory so `opensast up` and `opensast serve` agree on the token.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Where SonarQube Community Edition is reachable.
+    /// Where SonarQube Community Edition is reachable from the host (and from
+    /// your browser).
     pub sonar_url: String,
+    /// How the scanner container reaches SonarQube. A container cannot use the
+    /// host's `localhost`, so it joins the Compose network and uses the service
+    /// name instead.
+    #[serde(default = "default_internal_url")]
+    pub sonar_internal_url: String,
+    /// Compose network the scanner joins to reach the server.
+    #[serde(default = "default_network")]
+    pub sonar_network: String,
+    /// Sonar issue types worth surfacing. Code smells are excluded by default:
+    /// this is a security tool, and they drown out the findings that matter.
+    #[serde(default = "default_sonar_types")]
+    pub sonar_types: Vec<String>,
     /// Generated on first `opensast up`; never the admin password.
     #[serde(default)]
     pub sonar_token: Option<String>,
@@ -44,6 +57,18 @@ fn default_images() -> Images {
     }
 }
 
+fn default_internal_url() -> String {
+    "http://sonarqube:9000".into()
+}
+
+fn default_network() -> String {
+    "opensast_default".into()
+}
+
+fn default_sonar_types() -> Vec<String> {
+    vec!["VULNERABILITY".into(), "BUG".into()]
+}
+
 fn default_engines() -> Vec<String> {
     vec![
         "sonar".into(),
@@ -67,6 +92,9 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             sonar_url: "http://localhost:9000".into(),
+            sonar_internal_url: default_internal_url(),
+            sonar_network: default_network(),
+            sonar_types: default_sonar_types(),
             sonar_token: None,
             sonar_password: None,
             engines: default_engines(),
