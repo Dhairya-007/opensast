@@ -1,0 +1,6 @@
+/target
+/.palisade
+*.db
+*.db-journal
+.DS_Store
+/reports
