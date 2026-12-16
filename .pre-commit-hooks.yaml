@@ -1,7 +1,7 @@
 # For users of the `pre-commit` framework (https://pre-commit.com).
 #
 #   repos:
-#     - repo: https://github.com/OWNER/opensast
+#     - repo: https://github.com/Dhairya-007/opensast
 #       rev: v0.1.0
 #       hooks:
 #         - id: opensast-secrets

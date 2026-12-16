@@ -3,7 +3,7 @@
 ## Reporting a vulnerability
 
 Please report security issues privately through
-[GitHub's private vulnerability reporting](https://github.com/OWNER/opensast/security/advisories/new)
+[GitHub's private vulnerability reporting](https://github.com/Dhairya-007/opensast/security/advisories/new)
 rather than opening a public issue.
 
 Include what you did, what happened, and what you expected. A proof of concept

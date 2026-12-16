@@ -7,7 +7,7 @@
 #     -v "$PWD":/scan:ro \
 #     -v opensast-state:/state \
 #     -e OPENSAST_HOME=/state \
-#     ghcr.io/OWNER/opensast serve --bind 0.0.0.0:7878 --allow-remote
+#     ghcr.io/Dhairya-007/opensast serve --bind 0.0.0.0:7878 --allow-remote
 #
 # Mounting the Docker socket grants control of the host's Docker daemon, which
 # is root-equivalent. Only do this on a machine you would trust with that, and

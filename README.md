@@ -60,7 +60,7 @@ Needs [Docker](https://docs.docker.com/get-docker/) (running) and, to build from
 source, Rust 1.75+.
 
 ```bash
-git clone https://github.com/OWNER/opensast
+git clone https://github.com/Dhairya-007/opensast
 cd opensast
 cargo build --release
 ./target/release/opensast doctor     # check everything it depends on
@@ -163,7 +163,7 @@ If you use the [pre-commit framework](https://pre-commit.com):
 
 ```yaml
 repos:
-  - repo: https://github.com/OWNER/opensast
+  - repo: https://github.com/Dhairya-007/opensast
     rev: v0.1.0
     hooks:
       - id: opensast-secrets
@@ -220,7 +220,7 @@ jobs:
           fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install --git https://github.com/OWNER/opensast
+      - run: cargo install --git https://github.com/Dhairya-007/opensast
 
       # SonarQube needs a server; skip it in CI and run the three engines that
       # do not, or point --engines at a long-lived SonarQube instance instead.

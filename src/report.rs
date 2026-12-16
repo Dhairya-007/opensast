@@ -71,7 +71,7 @@ pub fn sarif(scan: &Scan, findings: &[Finding]) -> Value {
         "runs": [{
             "tool": { "driver": {
                 "name": "OpenSAST",
-                "informationUri": "https://github.com/OWNER/opensast",
+                "informationUri": "https://github.com/Dhairya-007/opensast",
                 "version": env!("CARGO_PKG_VERSION"),
                 "rules": rules,
             }},
