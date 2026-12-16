@@ -91,6 +91,8 @@ the analysis token, in `.opensast/config.json` (mode 600).
 | `opensast scans` | List recorded scans |
 | `opensast report <id> --format sarif\|html` | Re-export a stored scan |
 | `opensast engines` | Show what each engine contributes |
+| `opensast precommit` | Check staged content for secrets. Exits 1 to block a commit |
+| `opensast hook install\|uninstall` | Manage the git pre-commit hook |
 | `opensast doctor` | Diagnose Docker, SonarQube, token and image state |
 
 Useful flags on `scan`:
@@ -100,7 +102,94 @@ opensast scan . --engines semgrep,trivy      # subset of engines
 opensast scan . --sarif out.sarif            # write SARIF
 opensast scan . --html report.html           # write HTML
 opensast scan . --no-gate                    # report but always exit 0
+opensast scan . --fail-on high               # fail at high and above
+opensast scan . --json                       # machine-readable output
 ```
+
+`--json` prints the scan, the gate verdict and every finding as one document,
+and suppresses the human-facing output that would otherwise corrupt it:
+
+```bash
+opensast scan . --json | jq '.gate.passed, (.findings | length)'
+```
+
+## Stop secrets before they are committed
+
+A committed credential is exposed even if a later commit removes it — it stays
+in the history, and in every clone. So the cheapest place to catch one is before
+the commit, not in CI.
+
+```bash
+opensast hook install      # in the repo you want protected
+```
+
+That installs a `pre-commit` hook which checks **staged content** (not your
+working tree — those differ whenever you stage a fix and keep editing) and
+blocks the commit if it finds a credential:
+
+```
+opensast: commit blocked — 1 finding(s) at critical or worse
+
+  critical leak.py:1
+    Hardcoded secret: Uncovered a GitHub Personal Access Token
+    Revoke and rotate this credential now — removing it from the code does not
+    undo the exposure.
+
+To bypass once: git commit --no-verify
+```
+
+It is deliberately narrow so it stays fast — staged files only, gitleaks only,
+blocking only on `critical`. A clean commit costs well under a second.
+
+```bash
+opensast precommit --semgrep            # also run Semgrep's security rules
+opensast precommit --fail-on high       # block at high and above too
+opensast hook uninstall
+```
+
+The hook **fails closed**: if the binary goes missing it refuses the commit
+rather than silently passing. `.git/hooks` is per-clone and never shared, so
+whoever has the hook installed it deliberately — a security check that quietly
+does nothing looks exactly like a pass, which is the one outcome worth
+preventing.
+
+If you use the [pre-commit framework](https://pre-commit.com):
+
+```yaml
+repos:
+  - repo: https://github.com/OWNER/opensast
+    rev: v0.1.0
+    hooks:
+      - id: opensast-secrets
+```
+
+## Accepting known findings
+
+No team adopting a SAST tool on an existing codebase can clear the backlog at
+once. Without a way to accept findings the gate gets switched off entirely, so
+OpenSAST reads a `.opensast-ignore` file from the repository being scanned:
+
+```gitignore
+# Path patterns. `*` stays in one segment, `**` crosses segments.
+tests/**
+path:**/fixtures/**
+
+# A whole rule, when it does not apply to your stack. Say why.
+# This service has no HTTP surface; CSRF rules are noise. TICKET-184.
+rule:python.django.security.audit.csrf-exempt
+
+# One specific finding, by the fingerprint shown in the dashboard.
+# Rotated and inert. TICKET-201.
+fingerprint:a1b2c3d4e5f60718
+```
+
+Suppressed findings are **kept and marked "accepted"**, not deleted. They still
+appear in the dashboard and reports and are only excluded from the counts the
+gate reads, so accepted risk stays visible rather than silently vanishing.
+
+Commit the file. A suppression is a decision to accept risk and deserves the
+same review as any other change. See
+[`.opensast-ignore.example`](.opensast-ignore.example).
 
 ## In CI
 
@@ -149,7 +238,7 @@ jobs:
   "sonar_network": "opensast_default",       // Compose network the scanner joins
   "sonar_types": ["VULNERABILITY", "BUG"],   // code smells excluded by default
   "engines": ["sonar", "semgrep", "gitleaks", "trivy"],
-  "gate": { "critical": 1, "high": 1, "medium": null },
+  "gate": { "critical": 1, "high": 1, "medium": null, "low": null },
   "semgrep_rules": ["p/security-audit", "p/secrets", "p/owasp-top-ten"],
   "images": {
     "sonar_scanner": "sonarsource/sonar-scanner-cli:11",
