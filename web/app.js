@@ -239,6 +239,8 @@ function renderFindings() {
   // Accepted findings are hidden by default but never dropped: the backlog is
   // still there, and one click shows it.
   if (!$('f-suppressed').checked) findings = findings.filter((f) => !f.suppressed);
+  const cat = $('f-category').value;
+  if (cat !== 'all') findings = findings.filter((f) => f.category === cat);
 
   if (!findings.length) {
     wrap.append(
@@ -281,7 +283,9 @@ function renderFinding(f) {
 
   summary.append(badges, el('div', 'f-title', f.title));
   const where = f.line > 0 ? `${f.file}:${f.line}` : f.file;
-  summary.append(el('div', 'f-meta', `${where} · ${f.engine} · ${f.rule_id}`));
+  summary.append(
+    el('div', 'f-meta', `${where} · ${f.category} · ${f.engine} · ${f.rule_id}`)
+  );
   details.append(summary);
 
   const body = el('div', 'f-body');
@@ -363,6 +367,7 @@ for (const id of ['f-sev', 'f-engine']) {
 }
 $('f-new').addEventListener('change', renderFindings);
 $('f-suppressed').addEventListener('change', renderFindings);
+$('f-category').addEventListener('change', renderFindings);
 $('q').addEventListener('input', () => {
   clearTimeout(filterTimer);
   filterTimer = setTimeout(() => refreshSelected(), 250);
