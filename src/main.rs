@@ -91,9 +91,15 @@ enum Command {
         /// Write an HTML report here.
         #[arg(long)]
         html: Option<PathBuf>,
+        /// Fail at this severity or worse, overriding the configured gate.
+        #[arg(long, value_parser = ["critical", "high", "medium", "low"])]
+        fail_on: Option<String>,
         /// Exit 0 even when the quality gate fails.
         #[arg(long)]
         no_gate: bool,
+        /// Print the result as JSON instead of a human summary.
+        #[arg(long)]
+        json: bool,
     },
     /// Re-export a stored scan.
     Report {
@@ -222,8 +228,13 @@ async fn real_main() -> Result<()> {
             engines: chosen,
             sarif,
             html,
+            fail_on,
             no_gate,
+            json,
         } => {
+            if let Some(level) = &fail_on {
+                cfg.gate = model::Gate::fail_at_or_above(Severity::parse(level));
+            }
             let store = Store::open(&dir)?;
             let canonical = path
                 .canonicalize()
@@ -260,25 +271,52 @@ async fn real_main() -> Result<()> {
                 .await?
                 .context("scan vanished from the database")?;
 
-            print_summary(&scan_row, &findings);
+            let gate_result = cfg.gate.evaluate(&scan_row.counts);
+
+            if json {
+                // Stable shape for scripts: scan metadata, the gate verdict and
+                // every finding, suppressed ones included and flagged.
+                let doc = serde_json::json!({
+                    "scan": scan_row,
+                    "gate": {
+                        "passed": gate_result.is_ok(),
+                        "reason": gate_result.as_ref().err(),
+                    },
+                    "findings": findings,
+                });
+                println!("{}", serde_json::to_string_pretty(&doc)?);
+            } else {
+                print_summary(&scan_row, &findings);
+            }
 
             if let Some(p) = sarif {
                 let body = report::sarif(&scan_row, &findings);
                 std::fs::write(&p, serde_json::to_vec_pretty(&body)?)?;
-                println!("SARIF written to {}", p.display());
+                if !json {
+                    println!("SARIF written to {}", p.display());
+                }
             }
             if let Some(p) = html {
                 std::fs::write(&p, report::html(&scan_row, &findings))?;
-                println!("HTML written to {}", p.display());
+                if !json {
+                    println!("HTML written to {}", p.display());
+                }
             }
 
-            if let Err(msg) = cfg.gate.evaluate(&scan_row.counts) {
-                println!("\n\x1b[31m{msg}\x1b[0m");
-                if !no_gate {
-                    std::process::exit(1);
+            match &gate_result {
+                Err(msg) => {
+                    if !json {
+                        println!("\n\x1b[31m{msg}\x1b[0m");
+                    }
+                    if !no_gate {
+                        std::process::exit(1);
+                    }
                 }
-            } else {
-                println!("\n\x1b[32mquality gate passed\x1b[0m");
+                Ok(()) => {
+                    if !json {
+                        println!("\n\x1b[32mquality gate passed\x1b[0m");
+                    }
+                }
             }
         }
 

@@ -12,8 +12,8 @@ use crate::docker;
 use crate::engines;
 use crate::model::{Counts, EngineId, Finding, Scan, ScanStatus};
 use crate::sonar::Sonar;
-use crate::suppress::Suppressions;
 use crate::store::Store;
+use crate::suppress::Suppressions;
 
 pub struct ScanRequest {
     pub project: String,

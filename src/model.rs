@@ -215,14 +215,29 @@ pub struct Gate {
     pub critical: Option<u32>,
     pub high: Option<u32>,
     pub medium: Option<u32>,
+    #[serde(default)]
+    pub low: Option<u32>,
 }
 
 impl Gate {
+    /// A gate that fails on the first finding at `min` or worse. This is what
+    /// `--fail-on` builds.
+    pub fn fail_at_or_above(min: Severity) -> Gate {
+        let on = |s: Severity| (s >= min).then_some(1);
+        Gate {
+            critical: on(Severity::Critical),
+            high: on(Severity::High),
+            medium: on(Severity::Medium),
+            low: on(Severity::Low),
+        }
+    }
+
     pub fn evaluate(&self, c: &Counts) -> Result<(), String> {
         let checks = [
             ("critical", self.critical, c.critical),
             ("high", self.high, c.high),
             ("medium", self.medium, c.medium),
+            ("low", self.low, c.low),
         ];
         for (name, limit, actual) in checks {
             if let Some(limit) = limit {
@@ -286,6 +301,29 @@ mod tests {
             ..Default::default()
         };
         assert!(Gate::default().evaluate(&c).is_err());
+    }
+
+    #[test]
+    fn fail_on_threshold_covers_worse_levels_only() {
+        let gate = Gate::fail_at_or_above(Severity::High);
+        assert!(gate
+            .evaluate(&Counts {
+                medium: 50,
+                ..Default::default()
+            })
+            .is_ok());
+        assert!(gate
+            .evaluate(&Counts {
+                high: 1,
+                ..Default::default()
+            })
+            .is_err());
+        assert!(gate
+            .evaluate(&Counts {
+                critical: 1,
+                ..Default::default()
+            })
+            .is_err());
     }
 
     #[test]

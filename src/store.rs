@@ -247,11 +247,10 @@ impl Store {
 }
 
 fn counts_inner(c: &Connection, scan_id: &str) -> Result<Counts> {
-    let mut stmt =
-        c.prepare(
-            "SELECT severity, COUNT(*) FROM findings
+    let mut stmt = c.prepare(
+        "SELECT severity, COUNT(*) FROM findings
              WHERE scan_id=?1 AND suppressed=0 GROUP BY severity",
-        )?;
+    )?;
     let mut counts = Counts::default();
     let rows = stmt.query_map(params![scan_id], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, u32>(1)?))

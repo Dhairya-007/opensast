@@ -111,6 +111,7 @@ impl Default for Gate {
             critical: Some(1),
             high: Some(1),
             medium: None,
+            low: None,
         }
     }
 }
