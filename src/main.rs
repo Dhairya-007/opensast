@@ -59,6 +59,32 @@ fn name_the_project(body: &str, project: &str) -> String {
     serde_json::to_string_pretty(&doc).unwrap_or_else(|_| body.to_string())
 }
 
+/// What binding this address means, so the rule can be read in one place.
+#[derive(Debug, PartialEq, Eq)]
+enum Bind {
+    /// Reachable only from this machine.
+    Loopback,
+    /// `0.0.0.0` in a container, which is the only address a published port can
+    /// reach. What decides exposure there is the host side of `-p`, which this
+    /// process cannot see.
+    ContainerDefault,
+    /// A non-loopback address the operator asked for with --allow-remote.
+    Explicit,
+    Refuse,
+}
+
+fn bind_decision(addr: SocketAddr, allow_remote: bool, in_container: bool) -> Bind {
+    if addr.ip().is_loopback() {
+        Bind::Loopback
+    } else if allow_remote {
+        Bind::Explicit
+    } else if in_container && addr.ip().is_unspecified() {
+        Bind::ContainerDefault
+    } else {
+        Bind::Refuse
+    }
+}
+
 /// One timestamp format everywhere: RFC 3339 in UTC, which sorts lexically and
 /// is what the database, the API and the reports all store.
 pub fn now() -> String {
@@ -296,18 +322,22 @@ async fn real_main() -> Result<()> {
             let addr: SocketAddr = bind
                 .parse()
                 .with_context(|| format!("bad address: {bind}"))?;
-            if !addr.ip().is_loopback() && !allow_remote {
-                anyhow::bail!(
+            match bind_decision(addr, allow_remote, std::env::var_os("OPENSAST_CONTAINER").is_some()) {
+                Bind::Refuse => anyhow::bail!(
                     "refusing to bind {addr}. The API mounts host directories into containers, so \
                      anyone who can reach it can read any file this process can read. Put it behind \
                      authentication first, then pass --allow-remote."
-                );
-            }
-            if !addr.ip().is_loopback() {
-                tracing::warn!(
+                ),
+                Bind::ContainerDefault => tracing::warn!(
+                    "bound to {addr} inside a container. This API is unauthenticated and can read \
+                     any file this process can read, so publish it to loopback only: \
+                     -p 127.0.0.1:7878:7878"
+                ),
+                Bind::Explicit => tracing::warn!(
                     "bound to {addr} with --allow-remote: this API is unauthenticated and can read \
                      any file this process can read"
-                );
+                ),
+                Bind::Loopback => {}
             }
 
             let store = Store::open(&dir)?;
@@ -1034,6 +1064,25 @@ mod tests {
     fn truncate_is_char_safe() {
         assert_eq!(truncate("abc", 10), "abc");
         assert_eq!(truncate("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn a_container_may_bind_the_only_address_a_published_port_can_reach() {
+        let any: SocketAddr = "0.0.0.0:7878".parse().unwrap();
+        let local: SocketAddr = "127.0.0.1:7878".parse().unwrap();
+        let external: SocketAddr = "10.1.2.3:7878".parse().unwrap();
+
+        // The published image runs exactly this and used to exit immediately.
+        assert_eq!(bind_decision(any, false, true), Bind::ContainerDefault);
+
+        // Everything the guard protected before still holds.
+        assert_eq!(bind_decision(any, false, false), Bind::Refuse);
+        assert_eq!(bind_decision(external, false, true), Bind::Refuse);
+        assert_eq!(bind_decision(external, false, false), Bind::Refuse);
+
+        assert_eq!(bind_decision(local, false, false), Bind::Loopback);
+        assert_eq!(bind_decision(local, false, true), Bind::Loopback);
+        assert_eq!(bind_decision(external, true, false), Bind::Explicit);
     }
 
     #[test]
