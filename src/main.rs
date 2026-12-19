@@ -33,7 +33,6 @@ use store::Store;
 
 /// The Compose stack is baked into the binary so `opensast up` works from any
 /// directory, not just a checkout.
-const COMPOSE: &str = include_str!("../docker-compose.yml");
 
 /// One timestamp format everywhere: RFC 3339 in UTC, which sorts lexically and
 /// is what the database, the API and the reports all store.
@@ -205,15 +204,10 @@ async fn real_main() -> Result<()> {
     match cli.command {
         Command::Up { timeout } => {
             docker::daemon_ready().await?;
-            let compose_path = dir.join("sonarqube-compose.yml");
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(&compose_path, COMPOSE)?;
 
             println!("starting SonarQube Community Edition…");
-            let out = docker::compose(&compose_path, &["-p", "opensast", "up", "-d"]).await?;
-            if !out.ok() {
-                anyhow::bail!("`docker compose up` failed:\n{}", out.stderr.trim());
-            }
+            docker::stack_up().await?;
 
             let sonar_wait = Sonar::new(&cfg);
             sonar_wait
@@ -237,22 +231,12 @@ async fn real_main() -> Result<()> {
         }
 
         Command::Down { volumes } => {
-            let compose_path = dir.join("sonarqube-compose.yml");
-            if !compose_path.exists() {
-                std::fs::create_dir_all(&dir)?;
-                std::fs::write(&compose_path, COMPOSE)?;
-            }
-            let mut args = vec!["-p", "opensast", "down"];
             if volumes {
-                args.push("--volumes");
                 println!("stopping the stack and deleting its volumes…");
             } else {
                 println!("stopping the stack (volumes kept)…");
             }
-            let out = docker::compose(&compose_path, &args).await?;
-            if !out.ok() {
-                anyhow::bail!("`docker compose down` failed:\n{}", out.stderr.trim());
-            }
+            docker::stack_down(volumes).await?;
             println!("stopped");
         }
 
@@ -547,13 +531,8 @@ async fn real_main() -> Result<()> {
             }
 
             println!("\n3/3  starting SonarQube Community Edition");
-            let compose_path = dir.join("sonarqube-compose.yml");
             std::fs::create_dir_all(&dir)?;
-            std::fs::write(&compose_path, COMPOSE)?;
-            let out = docker::compose(&compose_path, &["-p", "opensast", "up", "-d"]).await?;
-            if !out.ok() {
-                anyhow::bail!("`docker compose up` failed:\n{}", out.stderr.trim());
-            }
+            docker::stack_up().await?;
             Sonar::new(&cfg)
                 .wait_until_up(Duration::from_secs(timeout), |m| println!("     {m}"))
                 .await?;
@@ -886,8 +865,10 @@ mod tests {
     }
 
     #[test]
-    fn embedded_compose_is_parseable_enough() {
-        assert!(COMPOSE.contains("sonarqube:community"));
-        assert!(COMPOSE.contains("name: opensast"));
+    fn stack_names_match_what_compose_used_to_create() {
+        assert_eq!(docker::SONAR_IMAGE, "sonarqube:community");
+        assert_eq!(docker::NETWORK, "opensast_default");
+        // The scanner joins this network by name to reach the server.
+        assert!(docker::VOLUMES.iter().all(|v| v.starts_with("opensast_")));
     }
 }

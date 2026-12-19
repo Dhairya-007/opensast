@@ -100,8 +100,9 @@ cargo build --release
 
 `./install.sh --from-source` does the same and runs the first-time setup after.
 
-The binary embeds the dashboard and the Compose file, so it works from any
-directory — you do not need to stay in the checkout.
+The binary embeds the dashboard and starts SonarQube itself, so it works from
+any directory — you do not need to stay in the checkout, and there is no Compose
+plugin to install.
 
 Whichever route you take, `opensast doctor` reports what is present and what is
 missing.

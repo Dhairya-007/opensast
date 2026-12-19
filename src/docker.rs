@@ -154,16 +154,181 @@ async fn docker_with_env(args: &[String], env: &[(String, String)]) -> Result<Ou
     })
 }
 
-/// `docker compose` (v2 plugin) with v1 `docker-compose` as a fallback.
-pub async fn compose(file: &Path, args: &[&str]) -> Result<Output> {
-    let mut v2 = argv(&["compose", "-f"]);
-    v2.push(file.display().to_string());
-    v2.extend(argv(args));
-    let out = docker(&v2).await?;
-    if out.status == -1 || out.stderr.contains("is not a docker command") {
-        let mut v1 = vec!["-f".to_string(), file.display().to_string()];
-        v1.extend(argv(args));
-        return exec("docker-compose", &v1).await;
+// ------------------------------------------------------------------ stack --
+//
+// SonarQube and its database used to be started with `docker compose`. The
+// published image installs the Docker CLI with --no-install-recommends and no
+// compose package, so `opensast up` could not work inside OpenSAST's own image;
+// plenty of Linux hosts with `docker.io` installed are in the same position.
+//
+// These names are exactly what `docker compose -p opensast` created, so an
+// existing installation keeps its database and its analysis history.
+
+pub const NETWORK: &str = "opensast_default";
+pub const SONAR_CONTAINER: &str = "opensast-sonarqube";
+pub const DB_CONTAINER: &str = "opensast-db";
+pub const SONAR_IMAGE: &str = "sonarqube:community";
+pub const DB_IMAGE: &str = "postgres:16-alpine";
+
+/// Volumes, in the order it is safe to delete them.
+pub const VOLUMES: [&str; 4] = [
+    "opensast_sonar_data",
+    "opensast_sonar_logs",
+    "opensast_sonar_extensions",
+    "opensast_pg_data",
+];
+
+/// `running`, `exited`, `created`… or `None` when there is no such container.
+async fn container_state(name: &str) -> Option<String> {
+    let out = docker(&argv(&["inspect", "-f", "{{.State.Status}}", name]))
+        .await
+        .ok()?;
+    if !out.ok() {
+        return None;
     }
-    Ok(out)
+    let state = out.stdout.trim().to_string();
+    (!state.is_empty()).then_some(state)
+}
+
+async fn ensure_network() -> Result<()> {
+    if docker(&argv(&["network", "inspect", NETWORK]))
+        .await
+        .map(|o| o.ok())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let out = docker(&argv(&["network", "create", NETWORK])).await?;
+    // A parallel `up` may have won the race, which is not a failure.
+    if !out.ok() && !out.stderr.contains("already exists") {
+        bail!("creating the {NETWORK} network: {}", out.stderr.trim());
+    }
+    Ok(())
+}
+
+async fn ensure_volumes() -> Result<()> {
+    for name in VOLUMES {
+        // `docker volume create` on an existing volume is a no-op.
+        let out = docker(&argv(&["volume", "create", name])).await?;
+        if !out.ok() {
+            bail!("creating the {name} volume: {}", out.stderr.trim());
+        }
+    }
+    Ok(())
+}
+
+/// Starts a container, or leaves it alone when it is already up.
+async fn ensure_container(name: &str, create: &[String]) -> Result<()> {
+    match container_state(name).await.as_deref() {
+        Some("running") => return Ok(()),
+        Some(_) => {
+            let out = docker(&argv(&["start", name])).await?;
+            if out.ok() {
+                return Ok(());
+            }
+            // Started from a container that cannot be revived; recreate it.
+            let _ = docker(&argv(&["rm", "-f", name])).await;
+        }
+        None => {}
+    }
+    let out = docker(create).await?;
+    if !out.ok() {
+        bail!("starting {name}: {}", out.stderr.trim());
+    }
+    Ok(())
+}
+
+/// Waits for Docker's own healthcheck to pass. The database has to be accepting
+/// connections before SonarQube starts, which is what `depends_on` did.
+async fn wait_healthy(name: &str, timeout: std::time::Duration) -> Result<()> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        let out = docker(&argv(&["inspect", "-f", "{{.State.Health.Status}}", name])).await?;
+        match out.stdout.trim() {
+            "healthy" => return Ok(()),
+            "unhealthy" => bail!("{name} reported itself unhealthy"),
+            _ => {}
+        }
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "{name} did not become healthy within {}s",
+                timeout.as_secs()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    }
+}
+
+/// Brings up the database and SonarQube. Safe to call when they are already up.
+pub async fn stack_up() -> Result<()> {
+    ensure_network().await?;
+    ensure_volumes().await?;
+
+    let mut db = argv(&["run", "-d", "--name", DB_CONTAINER]);
+    db.extend(argv(&["--network", NETWORK]));
+    // Compose published the service under its service name; SonarQube's JDBC URL
+    // still says `db`, so the alias has to stay.
+    db.extend(argv(&["--network-alias", "db"]));
+    db.extend(argv(&["-e", "POSTGRES_USER=sonar"]));
+    db.extend(argv(&["-e", "POSTGRES_PASSWORD=sonar"]));
+    db.extend(argv(&["-e", "POSTGRES_DB=sonar"]));
+    db.extend(argv(&["-v", "opensast_pg_data:/var/lib/postgresql/data"]));
+    db.extend(argv(&["--health-cmd", "pg_isready -U sonar"]));
+    db.extend(argv(&["--health-interval", "10s"]));
+    db.extend(argv(&["--health-timeout", "5s"]));
+    db.extend(argv(&["--health-retries", "10"]));
+    db.extend(argv(&["--restart", "unless-stopped"]));
+    db.push(DB_IMAGE.to_string());
+    ensure_container(DB_CONTAINER, &db).await?;
+    wait_healthy(DB_CONTAINER, std::time::Duration::from_secs(120)).await?;
+
+    let mut sonar = argv(&["run", "-d", "--name", SONAR_CONTAINER]);
+    sonar.extend(argv(&["--network", NETWORK]));
+    sonar.extend(argv(&[
+        "-e",
+        "SONAR_JDBC_URL=jdbc:postgresql://db:5432/sonar",
+    ]));
+    sonar.extend(argv(&["-e", "SONAR_JDBC_USERNAME=sonar"]));
+    sonar.extend(argv(&["-e", "SONAR_JDBC_PASSWORD=sonar"]));
+    // Elasticsearch refuses to start as root in some environments; this is the
+    // documented switch for running SonarQube in a container without tuning the
+    // host kernel.
+    sonar.extend(argv(&["-e", "SONAR_ES_BOOTSTRAP_CHECKS_DISABLE=true"]));
+    // Loopback only: the dashboard is not meant to be reachable from the network.
+    sonar.extend(argv(&["-p", "127.0.0.1:9000:9000"]));
+    sonar.extend(argv(&["-v", "opensast_sonar_data:/opt/sonarqube/data"]));
+    sonar.extend(argv(&["-v", "opensast_sonar_logs:/opt/sonarqube/logs"]));
+    sonar.extend(argv(&[
+        "-v",
+        "opensast_sonar_extensions:/opt/sonarqube/extensions",
+    ]));
+    sonar.extend(argv(&["--ulimit", "nofile=65536:65536"]));
+    sonar.extend(argv(&["--restart", "unless-stopped"]));
+    sonar.push(SONAR_IMAGE.to_string());
+    ensure_container(SONAR_CONTAINER, &sonar).await?;
+
+    Ok(())
+}
+
+/// Stops and removes the stack. `volumes` also deletes its data.
+pub async fn stack_down(volumes: bool) -> Result<()> {
+    for name in [SONAR_CONTAINER, DB_CONTAINER] {
+        let out = docker(&argv(&["rm", "-f", name])).await?;
+        // Removing something that is not there is the desired end state.
+        if !out.ok() && !out.stderr.contains("No such container") {
+            bail!("removing {name}: {}", out.stderr.trim());
+        }
+    }
+
+    let _ = docker(&argv(&["network", "rm", NETWORK])).await;
+
+    if volumes {
+        for name in VOLUMES {
+            let out = docker(&argv(&["volume", "rm", name])).await?;
+            if !out.ok() && !out.stderr.contains("no such volume") {
+                bail!("removing the {name} volume: {}", out.stderr.trim());
+            }
+        }
+    }
+    Ok(())
 }
