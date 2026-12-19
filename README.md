@@ -67,6 +67,22 @@ Five scanners produced 175 rows. Trivy and OSV both know about `CVE-2022-28346`;
 
 Nothing above needed installing. Each engine ran in a container OpenSAST pulled, against a read-only mount of the tree.
 
+### The dashboard
+
+```bash
+opensast serve     # http://127.0.0.1:7878
+```
+
+![The findings view: severity summary, scan log, category filters, and findings grouped by kind](docs/img/dashboard-findings.png)
+
+Every finding carries the file, the engine and the rule id. The **2 engines** badge is the deduplication made visible — that row was reported by both Trivy and OSV and is shown once. **new** marks what was not in the previous scan of the same project, which is the only number that matters on a codebase that already has findings.
+
+The filters above the list are the ones you actually reach for: free text over rule, file and message; the categories the findings fall into; and toggles for new-only and for findings you have already accepted.
+
+![The overview: critical, high and total counts, findings per scan over time, and projects ranked by risk](docs/img/dashboard-overview.png)
+
+Light, dark and system themes. The dashboard is served from the binary, binds to loopback, and makes no outbound requests.
+
 ### Which engines you have
 
 ```console
