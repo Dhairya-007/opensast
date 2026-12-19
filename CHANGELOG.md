@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `opensast explain` asks Claude what a finding means, whether it is likely real, and how to fix it. Off unless `ANTHROPIC_API_KEY` is set: it is the only part of OpenSAST that sends anything off the machine, and what it sends is assembled field by field so it can be reviewed.
+
 - **Trufflehog** as a seventh engine, for credentials that match no vendor token format. On a tree holding a private key, a GitHub token and a Postgres URL with the password inline, gitleaks found two and Trufflehog found all three. Verification is off: confirming a secret means sending it to the service it might belong to, which is the code owner's decision, not a scanner's default.
 
 - Four iOS `Info.plist` rules covering App Transport Security: ATS disabled app-wide, per-domain plain-HTTP exceptions, a minimum TLS version below 1.2, and forward secrecy turned off.

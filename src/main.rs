@@ -5,6 +5,7 @@ mod coverage;
 mod detect;
 mod docker;
 mod engines;
+mod explain;
 mod model;
 mod precommit;
 mod preflight;
@@ -159,6 +160,20 @@ enum Command {
         /// Write here instead of stdout.
         #[arg(long, short)]
         out: Option<PathBuf>,
+    },
+    /// Ask Claude to explain a finding: what it means, whether it is real, how to fix it.
+    ///
+    /// Off unless ANTHROPIC_API_KEY is set. This is the only part of OpenSAST
+    /// that sends anything off the machine — the finding and the lines of
+    /// source it points at.
+    Explain {
+        scan_id: String,
+        /// Explain one finding by fingerprint instead of the most severe ones.
+        #[arg(long)]
+        finding: Option<String>,
+        /// How many findings to explain, worst first.
+        #[arg(long, default_value_t = 1)]
+        limit: usize,
     },
     /// Show what each engine contributes.
     Engines,
@@ -678,6 +693,58 @@ async fn real_main() -> Result<()> {
                 }
                 // Straight to stdout so it can be piped into another tool.
                 None => print!("{body}"),
+            }
+        }
+
+        Command::Explain {
+            scan_id,
+            finding,
+            limit,
+        } => {
+            let Some(key) = explain::api_key() else {
+                anyhow::bail!(
+                    "ANTHROPIC_API_KEY is not set.\n\n\
+                     `explain` sends the finding and the lines of source it points at to the \n\
+                     Anthropic API. Every other part of OpenSAST runs locally, so this one is \n\
+                     off until you set that key deliberately."
+                );
+            };
+
+            let store = Store::open(&dir)?;
+            let all = store.findings(&scan_id).await?;
+            if all.is_empty() {
+                anyhow::bail!("no findings on scan {scan_id}");
+            }
+
+            let chosen: Vec<_> = match &finding {
+                Some(fp) => all.iter().filter(|f| &f.fingerprint == fp).collect(),
+                None => {
+                    let mut ranked: Vec<_> = all.iter().filter(|f| !f.suppressed).collect();
+                    // Worst first, so `--limit 1` explains the one that matters.
+                    ranked.sort_by_key(|f| std::cmp::Reverse(f.severity));
+                    ranked.into_iter().take(limit.max(1)).collect()
+                }
+            };
+            if chosen.is_empty() {
+                anyhow::bail!("no finding matching that fingerprint on scan {scan_id}");
+            }
+
+            for (i, f) in chosen.iter().enumerate() {
+                if i > 0 {
+                    println!("\n{}\n", "─".repeat(72));
+                }
+                println!(
+                    "\x1b[1m{} {}\x1b[0m\n{}:{}  ({})\n",
+                    f.severity.as_str().to_uppercase(),
+                    f.title,
+                    f.file,
+                    f.line,
+                    f.rule_id
+                );
+                match explain::explain(&key, f).await {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => eprintln!("could not explain this one: {e}"),
+                }
             }
         }
 
