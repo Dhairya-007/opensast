@@ -60,11 +60,9 @@ impl Platform {
     pub fn docker_install(&self) -> Option<&'static str> {
         match self {
             Platform::MacOs => Some("brew install --cask docker"),
-            Platform::Debian => {
-                Some("sudo apt-get update && sudo apt-get install -y docker.io docker-compose-v2")
-            }
-            Platform::Fedora => Some("sudo dnf install -y docker docker-compose"),
-            Platform::Arch => Some("sudo pacman -S --needed docker docker-compose"),
+            Platform::Debian => Some("sudo apt-get update && sudo apt-get install -y docker.io"),
+            Platform::Fedora => Some("sudo dnf install -y docker"),
+            Platform::Arch => Some("sudo pacman -S --needed docker"),
             _ => None,
         }
     }
