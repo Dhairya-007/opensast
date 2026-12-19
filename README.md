@@ -16,6 +16,85 @@ opensast serve              # browse results at http://127.0.0.1:7878
 
 ---
 
+## What a scan looks like
+
+A repository with an outdated `requirements.txt`, a `Dockerfile`, a `main.tf` and one `eval()`:
+
+```console
+$ opensast scan .
+scanning /srv/payments-api with semgrep, gitleaks, trivy, osv, checkov
+ INFO surveyed 4 files; languages: dockerfile, python, terraform
+ INFO running semgrep
+ INFO semgrep reported 2 finding(s)
+ INFO running gitleaks
+ INFO gitleaks reported 0 finding(s)
+ INFO running trivy
+ INFO trivy reported 68 finding(s)
+ INFO running osv
+ INFO osv reported 91 finding(s)
+ INFO running checkov
+ INFO checkov reported 14 finding(s)
+ INFO merged 175 raw findings into 84 unique (91 reported by more than one engine)
+
+84 finding(s): 6 critical, 28 high, 40 medium, 10 low, 0 info
+
+  critical trivy     Django 2.2.0 is affected by CVE-2019-14234
+           requirements.txt (CVE-2019-14234)
+  critical trivy     Django 2.2.0 is affected by CVE-2022-28346
+           requirements.txt (CVE-2022-28346)
+  high     semgrep   This codebase does not allow eval(); use a parser instead.
+           app.py:2 (opensast.rules.house-rule-no-eval)
+  high     trivy     S3 Access block should block public ACL
+           main.tf:1 (AVD-AWS-0086)
+  high     trivy     Image user should not be 'root'
+           Dockerfile (DS002)
+  medium   checkov   Ensure that a user for the container has been created
+           Dockerfile (CKV_DOCKER_3)
+  … and 14 more at high or above
+
+scan id: 643dab2bd805  (opensast report 643dab2bd805)
+
+quality gate failed: 6 critical finding(s), limit is 0
+```
+
+That line in the middle is the point of the whole tool:
+
+```
+merged 175 raw findings into 84 unique (91 reported by more than one engine)
+```
+
+Five scanners produced 175 rows. Trivy and OSV both know about `CVE-2022-28346`; you are shown it once, with both engines credited, instead of reading the same Django advisory twice in two different formats. Run the same five tools by hand and you get five reports to reconcile yourself.
+
+Nothing above needed installing. Each engine ran in a container OpenSAST pulled, against a read-only mount of the tree.
+
+### Which engines you have
+
+```console
+$ opensast engines
+SonarQube Community Edition provides the base analysis. These fill its gaps:
+
+  [x] sonar     Bugs, vulnerabilities and security hotspots across 20+ languages.
+  [x] semgrep   Taint-tracking security rules (injection, SSRF, deserialization) that Community Edition does not ship.
+  [x] gitleaks  Hardcoded secrets and credentials, including the full git history when one is present.
+  [x] trivy     Known-vulnerable dependencies (CVEs) and insecure infrastructure-as-code.
+  [x] osv       Lockfile vulnerabilities resolved against the OSV database, across every ecosystem it knows.
+  [x] checkov   Infrastructure-as-code and CI workflow misconfiguration, across every framework it parses.
+```
+
+`sonar` needs the server running (`opensast up`); the other five work on their own, which is what makes OpenSAST usable in a throwaway CI runner.
+
+### A bill of materials from the same tree
+
+```console
+$ opensast sbom . | jq '{format: .bomFormat, components: (.components | length)}'
+{
+  "format": "CycloneDX",
+  "components": 3
+}
+```
+
+---
+
 ## Why this exists
 
 SonarQube Community Edition is excellent at code quality and genuinely useful
@@ -30,7 +109,7 @@ for security, but three gaps matter if you are using it *as* your SAST tool:
 Every one of those is free and open source. OpenSAST is the glue: one command,
 one result set, one quality gate.
 
-## What it does on top of just running four tools
+## What it does on top of just running the tools yourself
 
 - **Cross-engine correlation.** Engines never agree on rule IDs — SonarQube calls
   a committed private key `secrets:S6706`, gitleaks calls it `private-key` — so

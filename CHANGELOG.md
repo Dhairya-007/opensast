@@ -21,6 +21,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The README opens with a real scan: the actual console output, the engine list, and the line showing 175 raw findings merged into 84.
+
 - SonarQube and its database are started directly rather than through `docker compose`, which the published image does not contain. Container, network and volume names are unchanged, so existing installations keep their data. Docker is now the only requirement.
 
 - The README's install section leads with the routes that need no toolchain: the script, the GHCR image and the release binaries, with the source build last. None of them were mentioned before.
