@@ -301,7 +301,7 @@ Those packs read code well, but say nothing about the manifest flags that decide
 
 ```console
 $ opensast scan ./android-app --engines semgrep
- INFO surveyed 3 files; languages: kotlin, xml
+ INFO surveyed 3 files; languages: kotlin, xml; mobile: android
  INFO semgrep reported 8 finding(s)
 
 8 finding(s): 0 critical, 4 high, 4 medium, 0 low, 0 info
