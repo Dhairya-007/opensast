@@ -36,9 +36,9 @@ pub struct Coverage {
 }
 
 /// Secrets and dependency scanning do not care about language: gitleaks reads
-/// text and Trivy reads manifests, so both apply everywhere.
-pub fn always_covered() -> [EngineId; 2] {
-    [EngineId::Gitleaks, EngineId::Trivy]
+/// text, and Trivy and OSV read manifests, so all three apply everywhere.
+pub fn always_covered() -> [EngineId; 3] {
+    [EngineId::Gitleaks, EngineId::Trivy, EngineId::Osv]
 }
 
 pub fn table() -> Vec<Coverage> {

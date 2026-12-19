@@ -721,7 +721,12 @@ fn resolve_engines(chosen: Option<&[String]>, cfg: &Config) -> Result<Vec<Engine
             Some(id) if !ids.contains(&id) => ids.push(id),
             Some(_) => {}
             None => anyhow::bail!(
-                "unknown engine `{n}`. Known engines: sonar, semgrep, gitleaks, trivy"
+                "unknown engine `{n}`. Known engines: {}",
+                EngineId::all()
+                    .iter()
+                    .map(|e| e.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ),
         }
     }

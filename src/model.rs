@@ -43,6 +43,7 @@ pub enum EngineId {
     Semgrep,
     Gitleaks,
     Trivy,
+    Osv,
 }
 
 impl EngineId {
@@ -52,6 +53,7 @@ impl EngineId {
             EngineId::Semgrep => "semgrep",
             EngineId::Gitleaks => "gitleaks",
             EngineId::Trivy => "trivy",
+            EngineId::Osv => "osv",
         }
     }
 
@@ -61,6 +63,7 @@ impl EngineId {
             EngineId::Semgrep,
             EngineId::Gitleaks,
             EngineId::Trivy,
+            EngineId::Osv,
         ]
     }
 
@@ -70,6 +73,7 @@ impl EngineId {
             "semgrep" => Some(EngineId::Semgrep),
             "gitleaks" => Some(EngineId::Gitleaks),
             "trivy" => Some(EngineId::Trivy),
+            "osv" | "osv-scanner" => Some(EngineId::Osv),
             _ => None,
         }
     }

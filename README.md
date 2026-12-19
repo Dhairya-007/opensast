@@ -25,7 +25,7 @@ for security, but three gaps matter if you are using it *as* your SAST tool:
 | --- | --- |
 | No taint analysis — it cannot follow untrusted input to a dangerous sink | **Semgrep** security rulesets (injection, SSRF, deserialization, path traversal) |
 | No meaningful secret detection | **gitleaks**, including the full git history, not just the working tree |
-| No dependency (SCA) scanning, no IaC checks | **Trivy** for known-vulnerable dependencies and insecure infrastructure-as-code |
+| No dependency (SCA) scanning, no IaC checks | **Trivy** for known-vulnerable dependencies and insecure infrastructure-as-code, and **OSV-Scanner** for lockfile vulnerabilities from the database the ecosystems publish to themselves |
 
 Every one of those is free and open source. OpenSAST is the glue: one command,
 one result set, one quality gate.
@@ -58,7 +58,7 @@ one result set, one quality gate.
 
 The only requirement is [Docker](https://docs.docker.com/get-docker/), running.
 Every analyzer runs in a container OpenSAST pulls itself, so there is no
-Semgrep, Trivy, Gitleaks or Java to install.
+Semgrep, Trivy, Gitleaks, OSV-Scanner or Java to install.
 
 **Script** — downloads the release binary for your platform and checks its
 SHA-256:
@@ -281,14 +281,15 @@ jobs:
   "sonar_internal_url": "http://sonarqube:9000", // as seen from the scanner container
   "sonar_network": "opensast_default",       // Compose network the scanner joins
   "sonar_types": ["VULNERABILITY", "BUG"],   // code smells excluded by default
-  "engines": ["sonar", "semgrep", "gitleaks", "trivy"],
+  "engines": ["sonar", "semgrep", "gitleaks", "trivy", "osv"],
   "gate": { "critical": 1, "high": 1, "medium": null, "low": null },
   "semgrep_rules": ["p/security-audit", "p/secrets", "p/owasp-top-ten"],
   "images": {
     "sonar_scanner": "sonarsource/sonar-scanner-cli:11",
     "semgrep": "semgrep/semgrep:1.97.0",
     "gitleaks": "zricethezav/gitleaks:v8.21.2",
-    "trivy": "aquasec/trivy:0.57.0"
+    "trivy": "aquasec/trivy:0.57.0",
+    "osv": "ghcr.io/google/osv-scanner:v1.9.2"
   }
 }
 ```
@@ -310,7 +311,7 @@ Please read this before deploying it for a team.
   `--security-opt no-new-privileges`, so a rule with a bad autofix cannot touch
   your working tree.
 - **Scanners run with `--network none`** except Semgrep (fetches rule packs),
-  Trivy (fetches its vulnerability database) and the Sonar scanner (talks to the
+  Trivy and OSV-Scanner (fetch vulnerability data) and the Sonar scanner (talks to the
   server).
 - **Secrets are redacted** before they reach the report or the database. Note
   that a finding still tells you a secret exists and where — treat the database
@@ -333,7 +334,8 @@ Found a vulnerability in OpenSAST itself? See [SECURITY.md](SECURITY.md).
   but for full Java results, build the project before scanning.
 - **SonarQube needs a server**, so the `sonar` engine does not work in a
   throwaway CI runner without one. The other three engines do.
-- **Semgrep and Trivy need network access** to fetch rules and the CVE database.
+- **Semgrep, Trivy and OSV-Scanner need network access** to fetch rules, the CVE
+  database and the OSV records.
   Fully air-gapped use needs locally mirrored rulesets.
 - **First run is slow**: it pulls four images and warms a vulnerability
   database. `opensast doctor` shows what is already cached.

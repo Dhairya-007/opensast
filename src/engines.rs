@@ -44,6 +44,7 @@ pub fn engine(id: EngineId) -> Box<dyn Engine> {
         EngineId::Semgrep => Box::new(Semgrep),
         EngineId::Gitleaks => Box::new(Gitleaks),
         EngineId::Trivy => Box::new(Trivy),
+        EngineId::Osv => Box::new(Osv),
         // SonarQube is not a container we run over /src the same way; it has its
         // own scanner plus a server API to read back. See `sonar.rs`.
         EngineId::Sonar => Box::new(Semgrep),
@@ -453,6 +454,142 @@ impl Engine for Trivy {
     }
 }
 
+// -------------------------------------------------------------------- OSV ---
+
+/// Dependency vulnerabilities from OSV, the open database the ecosystems
+/// themselves publish to.
+///
+/// This overlaps Trivy on purpose. Trivy matches installed packages against
+/// vendor advisories; OSV resolves lockfiles against the upstream records, and
+/// reaches ecosystems Trivy covers thinly. Two sources disagreeing about a
+/// dependency is worth seeing, and the fingerprint collapses the ones that
+/// agree into a single row.
+pub struct Osv;
+
+impl Engine for Osv {
+    fn id(&self) -> EngineId {
+        EngineId::Osv
+    }
+
+    fn purpose(&self) -> &'static str {
+        "Lockfile vulnerabilities resolved against the OSV database, across every ecosystem it knows."
+    }
+
+    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
+        Plan {
+            image: cfg.images.osv.clone(),
+            args: vec![
+                "--format".into(),
+                "json".into(),
+                "--output".into(),
+                "/out/osv.json".into(),
+                "--recursive".into(),
+                "/src".into(),
+            ],
+            // Resolves package versions against the OSV API.
+            network: Some("bridge".into()),
+            env: vec![],
+            report_file: Some("osv.json".into()),
+            // 1 means it found something, which is the normal case, not a failure.
+            ok_codes: vec![0, 1],
+        }
+    }
+
+    fn parse(&self, raw: &str) -> Result<Vec<Finding>> {
+        let v: Value = serde_json::from_str(raw)?;
+        let mut out = vec![];
+
+        for result in v["results"].as_array().into_iter().flatten() {
+            let source = rel(result["source"]["path"].as_str().unwrap_or_default());
+
+            for entry in result["packages"].as_array().into_iter().flatten() {
+                let pkg = entry["package"]["name"].as_str().unwrap_or("dependency");
+                let version = entry["package"]["version"].as_str().unwrap_or("?");
+                let ecosystem = entry["package"]["ecosystem"].as_str().unwrap_or_default();
+
+                for vuln in entry["vulnerabilities"].as_array().into_iter().flatten() {
+                    let id = vuln["id"].as_str().unwrap_or("OSV");
+                    let mut f = base(
+                        EngineId::Osv,
+                        severity_of(vuln, &entry["groups"]),
+                        source.clone(),
+                        // A lockfile entry is a dependency, not a line of code.
+                        0,
+                    );
+                    f.rule_id = id.to_string();
+                    f.title = format!("{pkg} {version} is affected by {id}");
+                    f.description = vuln["summary"]
+                        .as_str()
+                        .or_else(|| vuln["details"].as_str())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    // CVE aliases are what a reader recognises; keep them visible.
+                    let aliases = strings(vuln.get("aliases"));
+                    if !aliases.is_empty() {
+                        f.description = if f.description.is_empty() {
+                            format!("Also known as {}.", aliases.join(", "))
+                        } else {
+                            format!("{} (also known as {})", f.description, aliases.join(", "))
+                        };
+                    }
+                    f.reference = Some(format!("https://osv.dev/vulnerability/{id}"));
+                    f.remediation = fixed_version(vuln, pkg);
+                    f.category = Category::Dependency;
+                    if !ecosystem.is_empty() {
+                        f.snippet = Some(format!("{ecosystem}: {pkg}@{version}"));
+                    }
+                    out.push(finish(f));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// OSV records carry severity in two places and sometimes neither.
+fn severity_of(vuln: &Value, groups: &Value) -> Severity {
+    if let Some(label) = vuln["database_specific"]["severity"].as_str() {
+        return Severity::parse(label);
+    }
+    // Otherwise fall back to the group's worst CVSS base score.
+    let score = groups
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| g["max_severity"].as_str())
+        .filter_map(|s| s.parse::<f64>().ok())
+        .fold(f64::NAN, f64::max);
+    match score {
+        s if s >= 9.0 => Severity::Critical,
+        s if s >= 7.0 => Severity::High,
+        s if s >= 4.0 => Severity::Medium,
+        s if s > 0.0 => Severity::Low,
+        // Unscored is not the same as harmless: OSV publishes plenty of real
+        // advisories without a CVSS vector.
+        _ => Severity::Medium,
+    }
+}
+
+/// The first fixed version OSV knows about, as advice rather than a range dump.
+fn fixed_version(vuln: &Value, pkg: &str) -> Option<String> {
+    let fixed = vuln["affected"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|a| a["ranges"].as_array().into_iter().flatten())
+        .flat_map(|r| r["events"].as_array().into_iter().flatten())
+        .filter_map(|e| e["fixed"].as_str())
+        .next();
+    Some(match fixed {
+        Some(v) => format!("Upgrade {pkg} to {v} or later."),
+        None => format!(
+            "No fixed version is published yet. Check whether your code reaches the affected \
+             part of {pkg}, and pin or replace it if it does."
+        ),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,6 +626,47 @@ mod tests {
         assert_eq!(f[0].file, "config/settings.py");
         assert_eq!(f[0].cwe, vec!["CWE-798"]);
         assert!(f[0].remediation.as_ref().unwrap().contains("Revoke"));
+    }
+
+    #[test]
+    fn parses_osv_report() {
+        let raw = r#"{"results":[
+          {"source":{"path":"/src/go.mod","type":"lockfile"},"packages":[
+            {"package":{"name":"golang.org/x/net","version":"0.17.0","ecosystem":"Go"},
+             "vulnerabilities":[
+               {"id":"GHSA-4374-p667-p6c8","summary":"HTTP/2 rapid reset",
+                "aliases":["CVE-2023-39325"],
+                "database_specific":{"severity":"HIGH"},
+                "affected":[{"ranges":[{"events":[{"introduced":"0"},{"fixed":"0.17.1"}]}]}]}],
+             "groups":[{"ids":["GHSA-4374-p667-p6c8"],"max_severity":"7.5"}]}]}]}"#;
+
+        let f = Osv.parse(raw).unwrap();
+
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].severity, Severity::High);
+        assert_eq!(f[0].category, Category::Dependency);
+        assert_eq!(f[0].file, "go.mod");
+        assert_eq!(f[0].rule_id, "GHSA-4374-p667-p6c8");
+        // The CVE is what a reader recognises, so it has to survive into the text.
+        assert!(f[0].description.contains("CVE-2023-39325"));
+        assert!(f[0].remediation.as_ref().unwrap().contains("0.17.1"));
+        assert_eq!(f[0].snippet.as_deref(), Some("Go: golang.org/x/net@0.17.0"));
+    }
+
+    #[test]
+    fn scores_osv_records_that_carry_no_severity_label() {
+        // No `database_specific.severity`: the group's CVSS score decides.
+        let raw = r#"{"results":[{"source":{"path":"/src/Cargo.lock"},"packages":[
+          {"package":{"name":"time","version":"0.1.44","ecosystem":"crates.io"},
+           "vulnerabilities":[{"id":"RUSTSEC-2020-0071","summary":"Segfault"}],
+           "groups":[{"ids":["RUSTSEC-2020-0071"],"max_severity":"9.1"}]}]}]}"#;
+        assert_eq!(Osv.parse(raw).unwrap()[0].severity, Severity::Critical);
+
+        // Neither: an unscored advisory is still a real advisory.
+        let unscored = r#"{"results":[{"source":{"path":"/src/Cargo.lock"},"packages":[
+          {"package":{"name":"x","version":"1"},
+           "vulnerabilities":[{"id":"RUSTSEC-0000-0000"}],"groups":[]}]}]}"#;
+        assert_eq!(Osv.parse(unscored).unwrap()[0].severity, Severity::Medium);
     }
 
     #[test]

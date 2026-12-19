@@ -46,6 +46,7 @@ pub struct Images {
     pub semgrep: String,
     pub gitleaks: String,
     pub trivy: String,
+    pub osv: String,
 }
 
 fn default_images() -> Images {
@@ -54,6 +55,7 @@ fn default_images() -> Images {
         semgrep: "semgrep/semgrep:1.97.0".into(),
         gitleaks: "zricethezav/gitleaks:v8.21.2".into(),
         trivy: "aquasec/trivy:0.57.0".into(),
+        osv: "ghcr.io/google/osv-scanner:v1.9.2".into(),
     }
 }
 
