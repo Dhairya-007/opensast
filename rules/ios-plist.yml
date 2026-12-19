@@ -1,0 +1,68 @@
+# iOS Info.plist checks that the Semgrep registry packs do not cover.
+#
+# `p/mobsfscan` and `p/swift` read Swift and Objective-C, and catch keychain and
+# crypto misuse in code. The Info.plist is where an iOS app declares the things
+# that weaken the platform's own guarantees — App Transport Security exceptions
+# above all — and nothing in the registry reads it.
+rules:
+  - id: ios-ats-disabled-entirely
+    languages: [generic]
+    paths:
+      include: ["*Info.plist"]
+    severity: ERROR
+    message: >-
+      NSAllowsArbitraryLoads turns off App Transport Security for the whole app,
+      so every connection may fall back to plain HTTP. Remove it and add a
+      per-domain exception only for the hosts that genuinely need one.
+    metadata:
+      cwe: ["CWE-319: Cleartext Transmission of Sensitive Information"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+      references:
+        - https://developer.apple.com/documentation/bundleresources/information_property_list/nsapptransportsecurity
+    pattern: |
+      <key>NSAllowsArbitraryLoads</key>
+      <true/>
+
+  - id: ios-ats-insecure-http-loads
+    languages: [generic]
+    paths:
+      include: ["*Info.plist"]
+    severity: ERROR
+    message: >-
+      NSExceptionAllowsInsecureHTTPLoads permits plain HTTP to this domain.
+      Anything sent over it, including tokens and session cookies, is readable
+      by anyone on the path.
+    metadata:
+      cwe: ["CWE-319: Cleartext Transmission of Sensitive Information"]
+    pattern: |
+      <key>NSExceptionAllowsInsecureHTTPLoads</key>
+      <true/>
+
+  - id: ios-ats-weak-tls-version
+    languages: [generic]
+    paths:
+      include: ["*Info.plist"]
+    severity: WARNING
+    message: >-
+      An ATS exception lowers the minimum TLS version below 1.2. TLS 1.0 and 1.1
+      are deprecated and vulnerable to known downgrade attacks.
+    metadata:
+      cwe: ["CWE-327: Use of a Broken or Risky Cryptographic Algorithm"]
+    pattern-either:
+      - pattern: <string>TLSv1.0</string>
+      - pattern: <string>TLSv1.1</string>
+
+  - id: ios-ats-forward-secrecy-disabled
+    languages: [generic]
+    paths:
+      include: ["*Info.plist"]
+    severity: WARNING
+    message: >-
+      NSExceptionRequiresForwardSecrecy is off for this domain, so the app will
+      accept cipher suites without forward secrecy. A recorded session can then
+      be decrypted later if the server's key is ever compromised.
+    metadata:
+      cwe: ["CWE-327: Use of a Broken or Risky Cryptographic Algorithm"]
+    pattern: |
+      <key>NSExceptionRequiresForwardSecrecy</key>
+      <false/>

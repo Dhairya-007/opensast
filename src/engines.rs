@@ -185,6 +185,7 @@ const CUSTOM_RULES_DIR: &str = "/src/.opensast/rules";
 
 /// Rules OpenSAST ships itself, for gaps the registry packs leave.
 const ANDROID_MANIFEST_RULES: &str = include_str!("../rules/android-manifest.yml");
+const IOS_PLIST_RULES: &str = include_str!("../rules/ios-plist.yml");
 
 /// Where the staged rules land inside the output directory.
 ///
@@ -192,7 +193,7 @@ const ANDROID_MANIFEST_RULES: &str = include_str!("../rules/android-manifest.yml
 /// becomes the prefix on every id it reports — `opensast.android-debuggable-build`
 /// rather than `out.android-debuggable-build`. Those ids end up in SARIF and in
 /// suppression files, so they have to mean something.
-const BUNDLED_RULES_FILE: &str = "opensast/android-manifest.yml";
+const BUNDLED_RULES_DIR: &str = "opensast";
 
 /// Rule packs worth adding only when the tree is actually a mobile app. They
 /// cover the mistakes that are specific to a device — exported components,
@@ -238,15 +239,24 @@ impl Engine for Semgrep {
             args.push(pack.into());
         }
         // Rules shipped with OpenSAST, staged into /out because the registry
-        // packs do not cover the Android manifest's application-level flags.
+        // packs read code but not the files that configure the platform.
         let mut staged_files = vec![];
-        if survey.mobile.contains(&Mobile::Android) {
-            staged_files.push((
-                BUNDLED_RULES_FILE.to_string(),
-                ANDROID_MANIFEST_RULES.to_string(),
-            ));
+        for (platform, name, rules) in [
+            (
+                Mobile::Android,
+                "android-manifest.yml",
+                ANDROID_MANIFEST_RULES,
+            ),
+            (Mobile::Ios, "ios-plist.yml", IOS_PLIST_RULES),
+        ] {
+            if survey.mobile.contains(&platform) {
+                staged_files.push((format!("{BUNDLED_RULES_DIR}/{name}"), rules.to_string()));
+            }
+        }
+        if !staged_files.is_empty() {
+            // One --config for the directory: Semgrep loads every rule in it.
             args.push("--config".into());
-            args.push(format!("/out/{BUNDLED_RULES_FILE}"));
+            args.push(format!("/out/{BUNDLED_RULES_DIR}"));
         }
         // Rules the repository ships itself. The tree is already mounted at
         // /src, so they need no mount of their own.
@@ -817,6 +827,24 @@ fn severity_of_check(check: &Value) -> Severity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semgrep_stages_only_the_rules_the_platform_needs() {
+        let cfg = Config::default();
+        let mut survey = Survey::default();
+        assert!(Semgrep.plan(&cfg, &survey).staged_files.is_empty());
+
+        survey.mobile.insert(Mobile::Ios);
+        let ios = Semgrep.plan(&cfg, &survey);
+        let names: Vec<&str> = ios.staged_files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["opensast/ios-plist.yml"]);
+        // One --config for the directory, however many rule files are in it.
+        // (`--output /out/semgrep.json` is also a /out/ argument, so match exactly.)
+        assert_eq!(ios.args.iter().filter(|a| *a == "/out/opensast").count(), 1);
+
+        survey.mobile.insert(Mobile::Android);
+        assert_eq!(Semgrep.plan(&cfg, &survey).staged_files.len(), 2);
+    }
 
     #[test]
     fn semgrep_strips_the_mount_point_from_a_staged_rule_id() {

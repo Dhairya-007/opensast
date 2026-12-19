@@ -306,7 +306,7 @@ repos:
 
 An Android, iOS, Flutter or React Native tree is recognised by the files its toolchain requires — `AndroidManifest.xml`, `gradlew`, `Info.plist`, `Podfile`, `pubspec.yaml`, `metro.config.js` — not by counting `.kt` or `.swift` files, which are written for servers too. When those markers are there, Semgrep also runs the mobile rule packs (`p/mobsfscan`, `p/kotlin`, `p/swift`, `p/react-native`).
 
-Those packs read code well, but say nothing about the manifest flags that decide whether the app trusts plain HTTP or ships debuggable, so OpenSAST carries four rules for them:
+Those packs read code well, but say nothing about the files that configure the platform itself — the Android manifest and the iOS `Info.plist`, where an app declares whether it trusts plain HTTP, ships debuggable, or exempts a domain from App Transport Security. OpenSAST carries eight rules for those:
 
 | Rule | What it catches |
 | --- | --- |
@@ -314,6 +314,10 @@ Those packs read code well, but say nothing about the manifest flags that decide
 | `opensast.android-debuggable-build` | `debuggable="true"` in the manifest rather than left to the build type |
 | `opensast.android-exported-provider` | A content provider reachable by every other app on the device |
 | `opensast.android-backup-allowed` | `allowBackup="true"` — adb can copy private data off the device |
+| `opensast.ios-ats-disabled-entirely` | `NSAllowsArbitraryLoads` — App Transport Security off for the whole app |
+| `opensast.ios-ats-insecure-http-loads` | A per-domain exception permitting plain HTTP |
+| `opensast.ios-ats-weak-tls-version` | An exception lowering the minimum TLS version below 1.2 |
+| `opensast.ios-ats-forward-secrecy-disabled` | A domain accepting cipher suites without forward secrecy |
 
 ```console
 $ opensast scan ./android-app --engines semgrep
