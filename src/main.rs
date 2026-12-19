@@ -840,7 +840,10 @@ mod tests {
     fn falls_back_to_configured_engines() {
         let cfg = Config::default();
         let ids = resolve_engines(None, &cfg).unwrap();
-        assert_eq!(ids.len(), 4);
+        // Every engine is on by default; one nobody turns on finds nothing.
+        assert_eq!(ids.len(), EngineId::all().len());
+        assert!(ids.contains(&EngineId::Osv));
+        assert!(ids.contains(&EngineId::Checkov));
     }
 
     #[test]
