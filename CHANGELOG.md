@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Four iOS `Info.plist` rules covering App Transport Security: ATS disabled app-wide, per-domain plain-HTTP exceptions, a minimum TLS version below 1.2, and forward secrecy turned off.
+
 - Mobile support: Android, iOS, Flutter and React Native trees are recognised by their marker files, and Semgrep's mobile rule packs run for them. OpenSAST also ships four Android manifest rules the registry packs do not cover — cleartext traffic, backup, debuggable builds and exported providers.
 
 - `opensast sbom` writes a software bill of materials in CycloneDX 1.6 or SPDX 2.3, naming the project rather than the container's mount path.
