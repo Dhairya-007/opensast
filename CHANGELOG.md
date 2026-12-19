@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **OSV-Scanner** as a fifth engine: lockfile vulnerabilities resolved against the OSV database, which the ecosystems publish to directly. It overlaps Trivy deliberately — Trivy matches installed packages against vendor advisories, OSV resolves lockfiles against upstream records — and findings the two agree on collapse into one row.
+
 - `install.sh` downloads the release binary for the platform and verifies its SHA-256, so installing needs nothing but Docker. `--from-source` keeps the cargo build, and is the fallback where no binary is published.
 - A published binary for `aarch64-unknown-linux-gnu`, so ARM Linux no longer has to build from source.
 - 24 more languages are named by the survey, including Dart, Elixir, Solidity, PowerShell, Groovy, Vue and Bicep. The engines already scanned these files; the survey now says so instead of reporting an empty repo.
