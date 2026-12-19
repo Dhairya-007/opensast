@@ -526,6 +526,15 @@ impl Engine for Osv {
 
                 for vuln in entry["vulnerabilities"].as_array().into_iter().flatten() {
                     let id = vuln["id"].as_str().unwrap_or("OSV");
+                    // Trivy reports the CVE. OSV's own id is a GHSA or PYSEC
+                    // record, so keying on it would file the same vulnerability
+                    // twice. Prefer the CVE alias; the fingerprint then matches.
+                    let aliases = strings(vuln.get("aliases"));
+                    let key = aliases
+                        .iter()
+                        .find(|a| a.starts_with("CVE-"))
+                        .map(String::as_str)
+                        .unwrap_or(id);
                     let mut f = base(
                         EngineId::Osv,
                         severity_of(vuln, &entry["groups"]),
@@ -533,16 +542,23 @@ impl Engine for Osv {
                         // A lockfile entry is a dependency, not a line of code.
                         0,
                     );
-                    f.rule_id = id.to_string();
-                    f.title = format!("{pkg} {version} is affected by {id}");
+                    f.rule_id = key.to_string();
+                    f.title = format!("{pkg} {version} is affected by {key}");
                     f.description = vuln["summary"]
                         .as_str()
                         .or_else(|| vuln["details"].as_str())
                         .unwrap_or_default()
                         .trim()
                         .to_string();
-                    // CVE aliases are what a reader recognises; keep them visible.
-                    let aliases = strings(vuln.get("aliases"));
+                    // Every other identifier still belongs in the text, including
+                    // OSV's own id when the CVE was used as the key.
+                    let aliases: Vec<String> = aliases
+                        .iter()
+                        .map(String::as_str)
+                        .chain(std::iter::once(id))
+                        .filter(|a| *a != key)
+                        .map(String::from)
+                        .collect();
                     if !aliases.is_empty() {
                         f.description = if f.description.is_empty() {
                             format!("Also known as {}.", aliases.join(", "))
@@ -829,9 +845,10 @@ mod tests {
         assert_eq!(f[0].severity, Severity::High);
         assert_eq!(f[0].category, Category::Dependency);
         assert_eq!(f[0].file, "go.mod");
-        assert_eq!(f[0].rule_id, "GHSA-4374-p667-p6c8");
-        // The CVE is what a reader recognises, so it has to survive into the text.
-        assert!(f[0].description.contains("CVE-2023-39325"));
+        // Keyed on the CVE so Trivy's finding for the same flaw collapses into it.
+        assert_eq!(f[0].rule_id, "CVE-2023-39325");
+        // The GHSA record is still named, just not as the key.
+        assert!(f[0].description.contains("GHSA-4374-p667-p6c8"));
         assert!(f[0].remediation.as_ref().unwrap().contains("0.17.1"));
         assert_eq!(f[0].snippet.as_deref(), Some("Go: golang.org/x/net@0.17.0"));
     }
@@ -850,6 +867,23 @@ mod tests {
           {"package":{"name":"x","version":"1"},
            "vulnerabilities":[{"id":"RUSTSEC-0000-0000"}],"groups":[]}]}]}"#;
         assert_eq!(Osv.parse(unscored).unwrap()[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn osv_and_trivy_agree_on_a_fingerprint_for_the_same_cve() {
+        let osv = r#"{"results":[{"source":{"path":"/src/requirements.txt"},"packages":[
+          {"package":{"name":"django","version":"2.2.0","ecosystem":"PyPI"},
+           "vulnerabilities":[{"id":"GHSA-2gwj-7jmv-h26r","aliases":["CVE-2022-28346"],
+             "database_specific":{"severity":"CRITICAL"}}],"groups":[]}]}]}"#;
+        let trivy = r#"{"Results":[{"Target":"/src/requirements.txt","Vulnerabilities":[
+          {"VulnerabilityID":"CVE-2022-28346","PkgName":"django",
+           "InstalledVersion":"2.2.0","Severity":"CRITICAL"}]}]}"#;
+
+        let a = Osv.parse(osv).unwrap();
+        let b = Trivy.parse(trivy).unwrap();
+
+        // Same flaw, same file, two engines: one row in the dashboard, not two.
+        assert_eq!(a[0].fingerprint, b[0].fingerprint);
     }
 
     #[test]
