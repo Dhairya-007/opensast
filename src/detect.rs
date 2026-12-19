@@ -44,10 +44,38 @@ fn language_for(ext: &str) -> Option<&'static str> {
         "rs" => "rust",
         "scala" => "scala",
         "swift" => "swift",
-        "sh" | "bash" => "shell",
-        "tf" => "terraform",
+        "sh" | "bash" | "zsh" | "ksh" => "shell",
+        "ps1" | "psm1" => "powershell",
+        "tf" | "tfvars" => "terraform",
         "yaml" | "yml" => "yaml",
         "sql" => "sql",
+        // Below here the engines still scan the files; naming the language is
+        // what lets the survey and the dashboard say the repo was understood.
+        "dart" => "dart",
+        "ex" | "exs" => "elixir",
+        "erl" | "hrl" => "erlang",
+        "sol" => "solidity",
+        "lua" => "lua",
+        "pl" | "pm" => "perl",
+        "r" => "r",
+        "groovy" | "gradle" => "groovy",
+        "clj" | "cljs" | "cljc" => "clojure",
+        "hs" => "haskell",
+        "zig" => "zig",
+        "m" | "mm" => "objectivec",
+        "vb" => "vbnet",
+        "f90" | "f95" | "f03" => "fortran",
+        "jl" => "julia",
+        "nim" => "nim",
+        "cr" => "crystal",
+        "vue" => "vue",
+        "svelte" => "svelte",
+        "tofu" => "opentofu",
+        "bicep" => "bicep",
+        "json" => "json",
+        "toml" => "toml",
+        "xml" => "xml",
+        "proto" => "protobuf",
         _ => return None,
     })
 }
@@ -76,8 +104,10 @@ pub fn survey(root: &Path) -> Survey {
         has_git: root.join(".git").exists(),
         ..Default::default()
     };
+    // No depth cap. The skip list below keeps the walk away from the directories
+    // that make a tree deep for no reason, and WalkDir does not follow symlinks,
+    // so there is no loop to bound. A cap only ever hid part of a monorepo.
     for entry in WalkDir::new(root)
-        .max_depth(12)
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
@@ -128,5 +158,39 @@ mod tests {
         assert_eq!(s.languages.get("go"), Some(&1));
         assert_eq!(s.ranked().first().map(String::as_str), Some("python"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finds_files_below_the_old_depth_cap() {
+        let dir = std::env::temp_dir().join(format!("opensast-deep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Fifteen levels: a monorepo with vendored code gets here easily, and the
+        // old max_depth(12) stopped counting before it.
+        let deep = (0..15).fold(dir.clone(), |p, i| p.join(format!("l{i}")));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("buried.py"), "x = 1").unwrap();
+
+        let s = survey(&dir);
+        assert_eq!(s.languages.get("python"), Some(&1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn names_the_languages_sonarqube_has_no_profile_for() {
+        // These are scanned either way; naming them is how the survey shows the
+        // repo was understood rather than silently treated as empty.
+        for (ext, lang) in [
+            ("dart", "dart"),
+            ("ex", "elixir"),
+            ("sol", "solidity"),
+            ("lua", "lua"),
+            ("ps1", "powershell"),
+            ("gradle", "groovy"),
+            ("vue", "vue"),
+            ("bicep", "bicep"),
+        ] {
+            assert_eq!(language_for(ext), Some(lang), "extension .{ext}");
+        }
+        assert_eq!(language_for("unknown-extension"), None);
     }
 }
