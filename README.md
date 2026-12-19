@@ -223,13 +223,15 @@ the analysis token, in `.opensast/config.json` (mode 600).
 
 | Command | What it does |
 | --- | --- |
-| `opensast up` | Start the stack, wait for readiness, change the default password, mint an analysis token |
+| `opensast up` | Start SonarQube and its database, wait for readiness, change the default password, mint an analysis token |
 | `opensast down [--volumes]` | Stop the stack. `--volumes` also erases all SonarQube history |
 | `opensast scan <path>` | Scan a directory. Exits 1 if the quality gate fails |
 | `opensast serve [--bind ADDR]` | Serve the dashboard |
 | `opensast scans` | List recorded scans |
 | `opensast report <id> --format sarif\|html` | Re-export a stored scan |
+| `opensast sbom <path> [--format cyclonedx\|spdx]` | Write a bill of materials |
 | `opensast engines` | Show what each engine contributes |
+| `opensast languages` | Show what can be said about each language, and where it is thinner |
 | `opensast precommit` | Check staged content for secrets. Exits 1 to block a commit |
 | `opensast hook install\|uninstall` | Manage the git pre-commit hook |
 | `opensast doctor` | Diagnose Docker, SonarQube, token and image state |
@@ -243,6 +245,11 @@ opensast scan . --html report.html           # write HTML
 opensast scan . --no-gate                    # report but always exit 0
 opensast scan . --fail-on high               # fail at high and above
 opensast scan . --json                       # machine-readable output
+```
+
+```bash
+opensast sbom .                              # CycloneDX to stdout
+opensast sbom . --format spdx -o sbom.json   # SPDX to a file
 ```
 
 `--json` prints the scan, the gate verdict and every finding as one document,

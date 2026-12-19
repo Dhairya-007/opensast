@@ -9,13 +9,20 @@ result sets into one list a person can act on.
 ```
 opensast scan ~/code/api
    │
-   ├── 1. survey        walk the tree once: languages, file count, is there a .git?
+   ├── 1. survey        walk the tree once: languages, file count, is there a
+   │                    .git, is it an Android/iOS/Flutter/React Native app,
+   │                    does it ship its own rules in .opensast/rules?
    │
    ├── 2. analyze       one container per engine, in sequence
    │       ├─ SonarQube   scanner container → server → wait on the CE task → read API
-   │       ├─ Semgrep     taint rules                 (needs network: rule packs)
+   │       ├─ Semgrep     taint rules, mobile packs,  (needs network: rule packs)
+   │       │              repo rules from .opensast/rules, and rules OpenSAST
+   │       │              stages into /out
    │       ├─ gitleaks    secrets, incl. git history  (no network)
-   │       └─ Trivy       dependency CVEs, IaC        (needs network: CVE database)
+   │       ├─ Trivy       dependency CVEs, IaC        (needs network: CVE database)
+   │       ├─ OSV         lockfile CVEs               (needs network: OSV API)
+   │       └─ Checkov     IaC and CI workflows        (no network; skips a tree
+   │                      with no infrastructure in it)
    │
    ├── 3. merge         group by fingerprint, keep the worst severity,
    │                    union the detail, record which engines agreed
@@ -97,6 +104,8 @@ arbitrary and each is commented at its site:
 | Semgrep | `ERROR` → high, promoted to critical when the rule metadata reports **both** high impact and high confidence |
 | gitleaks | Always critical. A committed credential is exploitable as soon as the repo is readable |
 | Trivy | Its own `CRITICAL`…`LOW` maps directly |
+| OSV | `database_specific.severity` when the record has one, otherwise the CVSS score of the group that lists this advisory. Unscored means medium, not harmless: OSV publishes real advisories with no vector |
+| Checkov | Medium. The open-source build leaves `severity` null because it is a paid-tier field, and a null grade is not the same as a safe one |
 
 On merge the **worst** severity wins — under-reporting a real vulnerability costs
 more than over-reporting a minor one — but the losing row still contributes any
@@ -110,7 +119,7 @@ it.
 | Boundary | Control |
 | --- | --- |
 | Repository → analyzer | `/src` mounted read-only, `--cap-drop ALL`, `--security-opt no-new-privileges` |
-| Analyzer → network | `--network none` by default; opted into only by Semgrep, Trivy and the Sonar scanner, each with a comment saying why |
+| Analyzer → network | `--network none` by default; opted into only by Semgrep, Trivy, OSV and the Sonar scanner, each with a comment saying why. Checkov runs with no network at all |
 | Findings → dashboard | DOM built with `createElement`/`textContent`; no `innerHTML` anywhere in `web/` |
 | Secrets → storage | gitleaks runs with `--redact`, so raw credentials never reach the database or a report |
 | HTTP API → host | The scan endpoint mounts arbitrary host paths and has no auth, so `serve` is loopback-only and refuses other interfaces without `--allow-remote` |
@@ -121,6 +130,25 @@ it.
 `engines::run` handles pulling, mounting, the container invocation, exit codes
 and reading the report, so an implementation is mostly a parser. See
 [CONTRIBUTING.md](../CONTRIBUTING.md).
+
+Three things that are easy to get wrong, each of which has been got wrong here:
+
+- **Register it everywhere.** `EngineId` needs the variant, `as_str`, `all` and
+  `parse`; `Images` needs the pinned image; and `default_engines` needs the id,
+  or the engine ships switched off and finds nothing.
+- **Exit codes.** Most scanners exit non-zero *because they found something*.
+  Put those codes in `ok_codes` or every vulnerable repository looks like a
+  broken scan.
+- **Rule ids are the fingerprint.** Two engines reporting one flaw only merge if
+  they name it the same way, so prefer the identifier everyone else uses — the
+  CVE — over the one the tool happens to publish under.
+
+A plan can also carry `staged_files`: pairs of name and contents written into
+the output directory before the container starts. `/out` is already mounted, so
+this is how an engine hands a container something baked into the binary, such as
+the Android manifest rules in `rules/`. Semgrep namespaces a rule by the path it
+was loaded from, so a staged rule arrives as `out.<...>` and the parser strips
+that prefix: the mount point is not part of a rule's identity.
 
 The one piece of advice worth repeating: **parse from `serde_json::Value`, not
 generated structs.** These tools add fields between releases, and a scan should
