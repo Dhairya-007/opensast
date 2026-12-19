@@ -48,6 +48,7 @@ pub struct Images {
     pub trivy: String,
     pub osv: String,
     pub checkov: String,
+    pub trufflehog: String,
 }
 
 fn default_images() -> Images {
@@ -58,6 +59,7 @@ fn default_images() -> Images {
         trivy: "aquasec/trivy:0.57.0".into(),
         osv: "ghcr.io/google/osv-scanner:v1.9.2".into(),
         checkov: "bridgecrew/checkov:3.4.15".into(),
+        trufflehog: "trufflesecurity/trufflehog:3.99.9".into(),
     }
 }
 
@@ -84,6 +86,7 @@ fn default_engines() -> Vec<String> {
         "trivy".into(),
         "osv".into(),
         "checkov".into(),
+        "trufflehog".into(),
     ]
 }
 

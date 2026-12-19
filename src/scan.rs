@@ -315,23 +315,51 @@ fn sort_findings(out: &mut [Finding]) {
 /// across engines, which is the whole point of running more than one.
 ///
 /// For secrets specifically, location is a reliable key: one line holds one
-/// credential, so two engines reporting a secret within a line of each other are
-/// reporting the same credential. This is deliberately *not* applied to other
-/// categories — several distinct CVEs legitimately share one line of a lockfile,
-/// and collapsing those would hide real findings.
+/// credential, so two engines reporting a secret on the same line are reporting
+/// the same credential. This is deliberately *not* applied to other categories —
+/// several distinct CVEs legitimately share one line of a lockfile, and
+/// collapsing those would hide real findings.
+///
+/// Matching runs in two passes. The first merges secrets on the *same* line,
+/// which is never wrong. The second allows a line of slack, because engines
+/// disagree about whether a multi-line credential starts at its header or its
+/// first content line — but only between two findings that no other engine has
+/// corroborated yet.
+///
+/// That second condition is what stops a settings file collapsing into one row.
+/// A line where two engines already agree is a credential in its own right, and
+/// absorbing its neighbour would throw away a different secret: a Postgres URL
+/// on line 1 and a GitHub token on line 2 are two problems, not one.
 fn correlate_secrets(findings: &mut Vec<Finding>) {
+    // Same line first, and to completion. Only then is it known which findings
+    // two engines already agree on, which is what the second pass needs.
+    let same_line = collapse_secrets(std::mem::take(findings), |k, f| {
+        k.file == f.file && k.line == f.line
+    });
+    *findings = collapse_secrets(same_line, |k, f| {
+        k.file == f.file
+            && k.line.abs_diff(f.line) <= 1
+            && k.also_reported_by.is_empty()
+            && f.also_reported_by.is_empty()
+    });
+}
+
+/// Folds secrets together wherever `same` says two are the same credential,
+/// keeping the most severe and recording the other engine.
+fn collapse_secrets(
+    findings: Vec<Finding>,
+    same: impl Fn(&Finding, &Finding) -> bool,
+) -> Vec<Finding> {
     let mut keep: Vec<Finding> = Vec::with_capacity(findings.len());
 
-    for f in std::mem::take(findings) {
+    for f in findings {
         if f.category != Category::Secret || f.line == 0 {
             keep.push(f);
             continue;
         }
-        // Allow a line of slack: engines disagree on whether a multi-line
-        // credential starts at its header or its first content line.
-        let existing = keep.iter_mut().find(|k| {
-            k.category == Category::Secret && k.file == f.file && k.line.abs_diff(f.line) <= 1
-        });
+        let existing = keep
+            .iter_mut()
+            .find(|k| k.category == Category::Secret && same(k, &f));
         match existing {
             Some(k) => {
                 if f.severity > k.severity {
@@ -360,8 +388,7 @@ fn correlate_secrets(findings: &mut Vec<Finding>) {
             None => keep.push(f),
         }
     }
-
-    *findings = keep;
+    keep
 }
 
 /// Marks findings matching `.opensast-ignore`. Returns how many were marked.
@@ -540,6 +567,77 @@ mod tests {
         correlate_secrets(&mut findings);
         assert_eq!(findings.len(), 1);
         assert!(findings[0].also_reported_by.len() == 1);
+    }
+
+    #[test]
+    fn an_adjacent_secret_is_not_absorbed_into_a_corroborated_one() {
+        // A settings file: a Postgres URL on line 1, a GitHub token on line 2
+        // that two engines both found. The slack that exists for multi-line
+        // keys used to swallow the Postgres credential entirely.
+        let mut findings = vec![
+            secret(
+                EngineId::Trufflehog,
+                Severity::High,
+                "settings.py",
+                1,
+                "trufflehog.postgres",
+            ),
+            secret(
+                EngineId::Gitleaks,
+                Severity::Critical,
+                "settings.py",
+                2,
+                "github-pat",
+            ),
+            secret(
+                EngineId::Trufflehog,
+                Severity::High,
+                "settings.py",
+                2,
+                "trufflehog.github",
+            ),
+        ];
+        correlate_secrets(&mut findings);
+
+        assert_eq!(findings.len(), 2, "the Postgres credential must survive");
+        assert!(findings.iter().any(|f| f.line == 1));
+    }
+
+    #[test]
+    fn secret_correlation_does_not_depend_on_engine_order() {
+        let build = || {
+            vec![
+                secret(
+                    EngineId::Gitleaks,
+                    Severity::Critical,
+                    "settings.py",
+                    2,
+                    "github-pat",
+                ),
+                secret(
+                    EngineId::Trufflehog,
+                    Severity::High,
+                    "settings.py",
+                    1,
+                    "trufflehog.postgres",
+                ),
+                secret(
+                    EngineId::Trufflehog,
+                    Severity::High,
+                    "settings.py",
+                    2,
+                    "trufflehog.github",
+                ),
+            ]
+        };
+        let mut forward = build();
+        correlate_secrets(&mut forward);
+        let mut reversed = build();
+        reversed.reverse();
+        correlate_secrets(&mut reversed);
+
+        assert_eq!(forward.len(), reversed.len());
+        assert_eq!(forward.len(), 2);
     }
 
     #[test]
