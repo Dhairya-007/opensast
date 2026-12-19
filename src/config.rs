@@ -74,11 +74,16 @@ fn default_sonar_types() -> Vec<String> {
 }
 
 fn default_engines() -> Vec<String> {
+    // An engine nobody turns on finds nothing. Checkov skips itself on a
+    // repository with no infrastructure, and OSV only reads lockfiles, so the
+    // cost of having both on is small next to missing what they catch.
     vec![
         "sonar".into(),
         "semgrep".into(),
         "gitleaks".into(),
         "trivy".into(),
+        "osv".into(),
+        "checkov".into(),
     ]
 }
 
