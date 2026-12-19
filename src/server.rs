@@ -63,29 +63,36 @@ impl IntoResponse for AppError {
 type ApiResult<T> = std::result::Result<T, AppError>;
 
 pub fn router(state: AppState) -> Router {
+    routes().with_state(state)
+}
+
+/// The route table on its own, without state.
+///
+/// Split out so a test can build it: axum parses every path when the route is registered and
+/// panics on a malformed one, which no amount of compiling will catch.
+fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/engines", get(list_engines))
         .route("/api/stack", get(stack_status))
         .route("/api/auth", get(auth_status).post(sign_in).delete(sign_out))
         .route("/api/projects", get(list_projects))
-        .route("/api/projects/:key/path", post(set_project_path))
-        .route("/api/projects/:key/scan", post(scan_project))
-        .route("/api/projects/:key/trend", get(project_trend))
+        .route("/api/projects/{key}/path", post(set_project_path))
+        .route("/api/projects/{key}/scan", post(scan_project))
+        .route("/api/projects/{key}/trend", get(project_trend))
         .route("/api/codebases", post(add_codebase))
         .route("/api/images", get(list_images).post(pull_images))
         .route("/api/languages", get(list_languages))
         .route("/api/scans", get(list_scans).post(create_scan))
-        .route("/api/scans/:id", get(get_scan).delete(delete_scan))
-        .route("/api/scans/:id/findings", get(get_findings))
-        .route("/api/scans/:id/logs", get(get_logs))
-        .route("/api/scans/:id/file", get(get_source))
-        .route("/api/scans/:id/report.sarif", get(get_sarif))
-        .route("/api/scans/:id/report.html", get(get_html))
+        .route("/api/scans/{id}", get(get_scan).delete(delete_scan))
+        .route("/api/scans/{id}/findings", get(get_findings))
+        .route("/api/scans/{id}/logs", get(get_logs))
+        .route("/api/scans/{id}/file", get(get_source))
+        .route("/api/scans/{id}/report.sarif", get(get_sarif))
+        .route("/api/scans/{id}/report.html", get(get_html))
         .route("/", get(index))
-        .route("/*path", get(asset))
+        .route("/{*path}", get(asset))
         .layer(tower_http::trace::TraceLayer::new_for_http())
-        .with_state(state)
 }
 
 pub async fn serve(state: AppState, addr: SocketAddr) -> anyhow::Result<()> {
@@ -912,6 +919,14 @@ mod tests {
         assert_eq!(shellexpand_tilde("~/code"), "/home/x/code");
         assert_eq!(shellexpand_tilde("/abs/code"), "/abs/code");
         assert_eq!(shellexpand_tilde("rel"), "rel");
+    }
+
+    #[test]
+    fn every_route_path_is_valid() {
+        // axum panics at registration on a bad path, so building the table is the assertion.
+        // Without this, the 0.7 to 0.8 upgrade compiled and tested green and then panicked on
+        // the first `opensast serve`, because 0.8 renamed `:id` to `{id}`.
+        let _ = routes();
     }
 
     #[test]
