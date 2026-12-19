@@ -10,10 +10,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `install.sh` downloads the release binary for the platform and verifies its SHA-256, so installing needs nothing but Docker. `--from-source` keeps the cargo build, and is the fallback where no binary is published.
 - A published binary for `aarch64-unknown-linux-gnu`, so ARM Linux no longer has to build from source.
+- 24 more languages are named by the survey, including Dart, Elixir, Solidity, PowerShell, Groovy, Vue and Bicep. The engines already scanned these files; the survey now says so instead of reporting an empty repo.
 
 ### Changed
 
+- SonarQube and its database are started directly rather than through `docker compose`, which the published image does not contain. Container, network and volume names are unchanged, so existing installations keep their data. Docker is now the only requirement.
+
 - The README's install section leads with the routes that need no toolchain: the script, the GHCR image and the release binaries, with the source build last. None of them were mentioned before.
+
+### Fixed
+
+- The repository survey stopped at twelve directory levels, so files below that went uncounted in a deep monorepo.
 
 ## [0.1.0] — 2026-12-16
 
