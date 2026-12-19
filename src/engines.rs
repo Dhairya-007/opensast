@@ -6,10 +6,11 @@
 
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::config::Config;
-use crate::detect::Survey;
+use crate::detect::{Mobile, Survey};
 use crate::docker::{self, ContainerRun};
 use crate::model::{Category, EngineId, Finding, Severity};
 
@@ -25,6 +26,10 @@ pub struct Plan {
     /// Exit codes that are not a failure. Most scanners exit non-zero purely
     /// because they found something, which is not an error.
     pub ok_codes: Vec<i32>,
+    /// Files to write into the output directory before the container starts,
+    /// as (name, contents). `/out` is already mounted, so this is how an engine
+    /// hands the container something that is baked into the binary.
+    pub staged_files: Vec<(String, String)>,
 }
 
 pub trait Engine: Send + Sync {
@@ -61,6 +66,15 @@ pub async fn run(
     survey: &Survey,
 ) -> Result<(Vec<Finding>, String)> {
     let plan = e.plan(cfg, survey);
+    for (name, contents) in &plan.staged_files {
+        let path = out_dir.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&path, contents)
+            .with_context(|| format!("staging {name} for {}", e.id().as_str()))?;
+    }
     docker::pull(&plan.image).await?;
 
     let out = docker::run_scanner(ContainerRun {
@@ -169,6 +183,39 @@ fn base(engine: EngineId, severity: Severity, file: String, line: u32) -> Findin
 /// Where a repository's own rules live, as the container sees them.
 const CUSTOM_RULES_DIR: &str = "/src/.opensast/rules";
 
+/// Rules OpenSAST ships itself, for gaps the registry packs leave.
+const ANDROID_MANIFEST_RULES: &str = include_str!("../rules/android-manifest.yml");
+
+/// Where the staged rules land inside the output directory.
+///
+/// Semgrep namespaces a rule by the directory its file sits in, so this name
+/// becomes the prefix on every id it reports — `opensast.android-debuggable-build`
+/// rather than `out.android-debuggable-build`. Those ids end up in SARIF and in
+/// suppression files, so they have to mean something.
+const BUNDLED_RULES_FILE: &str = "opensast/android-manifest.yml";
+
+/// Rule packs worth adding only when the tree is actually a mobile app. They
+/// cover the mistakes that are specific to a device — exported components,
+/// cleartext traffic, keys in the bundle, insecure local storage — and have
+/// nothing to say about a server.
+fn mobile_rule_packs(mobile: &BTreeSet<Mobile>) -> Vec<&'static str> {
+    let mut packs = vec![];
+    if mobile.contains(&Mobile::Android) {
+        packs.push("p/mobsfscan");
+        packs.push("p/kotlin");
+    }
+    if mobile.contains(&Mobile::Ios) {
+        packs.push("p/mobsfscan");
+        packs.push("p/swift");
+    }
+    if mobile.contains(&Mobile::ReactNative) || mobile.contains(&Mobile::Flutter) {
+        packs.push("p/react-native");
+    }
+    packs.sort_unstable();
+    packs.dedup();
+    packs
+}
+
 pub struct Semgrep;
 
 impl Engine for Semgrep {
@@ -185,6 +232,21 @@ impl Engine for Semgrep {
         for r in &cfg.semgrep_rules {
             args.push("--config".into());
             args.push(r.clone());
+        }
+        for pack in mobile_rule_packs(&survey.mobile) {
+            args.push("--config".into());
+            args.push(pack.into());
+        }
+        // Rules shipped with OpenSAST, staged into /out because the registry
+        // packs do not cover the Android manifest's application-level flags.
+        let mut staged_files = vec![];
+        if survey.mobile.contains(&Mobile::Android) {
+            staged_files.push((
+                BUNDLED_RULES_FILE.to_string(),
+                ANDROID_MANIFEST_RULES.to_string(),
+            ));
+            args.push("--config".into());
+            args.push(format!("/out/{BUNDLED_RULES_FILE}"));
         }
         // Rules the repository ships itself. The tree is already mounted at
         // /src, so they need no mount of their own.
@@ -217,6 +279,7 @@ impl Engine for Semgrep {
             ],
             report_file: Some("semgrep.json".into()),
             ok_codes: vec![0, 1],
+            staged_files,
         }
     }
 
@@ -247,7 +310,15 @@ impl Engine for Semgrep {
                 rel(r["path"].as_str().unwrap_or_default()),
                 line,
             );
-            f.rule_id = r["check_id"].as_str().unwrap_or("semgrep").to_string();
+            // Semgrep namespaces a rule by the path its file was loaded from, so
+            // rules OpenSAST stages into the output mount come back as
+            // `out.opensast.<id>`. The mount point is not part of the rule's
+            // identity and would follow the id into SARIF and suppression files.
+            let check_id = r["check_id"].as_str().unwrap_or("semgrep");
+            f.rule_id = check_id
+                .strip_prefix("out.")
+                .unwrap_or(check_id)
+                .to_string();
             f.title = extra["message"]
                 .as_str()
                 .unwrap_or("Semgrep finding")
@@ -326,6 +397,7 @@ impl Engine for Gitleaks {
             env,
             report_file: Some("gitleaks.json".into()),
             ok_codes: vec![0, 1],
+            staged_files: vec![],
         }
     }
 
@@ -400,6 +472,7 @@ impl Engine for Trivy {
             env: vec![("TRIVY_CACHE_DIR".into(), "/out/.trivy-cache".into())],
             report_file: Some("trivy.json".into()),
             ok_codes: vec![0],
+            staged_files: vec![],
         }
     }
 
@@ -509,6 +582,7 @@ impl Engine for Osv {
             report_file: Some("osv.json".into()),
             // 1 means it found something, which is the normal case, not a failure.
             ok_codes: vec![0, 1],
+            staged_files: vec![],
         }
     }
 
@@ -669,6 +743,7 @@ impl Engine for Checkov {
             env: vec![],
             report_file: Some("results_json.json".into()),
             ok_codes: vec![0],
+            staged_files: vec![],
         }
     }
 
@@ -742,6 +817,38 @@ fn severity_of_check(check: &Value) -> Severity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semgrep_strips_the_mount_point_from_a_staged_rule_id() {
+        let raw = r#"{"results":[{"check_id":"out.opensast.android-debuggable-build",
+          "path":"/src/app/src/main/AndroidManifest.xml","start":{"line":4},"end":{"line":4},
+          "extra":{"severity":"ERROR","message":"debuggable is set","metadata":{}}}]}"#;
+
+        let f = Semgrep.parse(raw).unwrap();
+
+        assert_eq!(f[0].rule_id, "opensast.android-debuggable-build");
+    }
+
+    #[test]
+    fn semgrep_adds_mobile_packs_only_for_mobile_trees() {
+        let cfg = Config::default();
+        let mut survey = Survey::default();
+
+        let server = Semgrep.plan(&cfg, &survey);
+        assert!(!server.args.iter().any(|a| a == "p/mobsfscan"));
+
+        survey.mobile.insert(Mobile::Android);
+        let android = Semgrep.plan(&cfg, &survey);
+        assert!(android.args.iter().any(|a| a == "p/mobsfscan"));
+        assert!(android.args.iter().any(|a| a == "p/kotlin"));
+        assert!(!android.args.iter().any(|a| a == "p/swift"));
+
+        // An app that ships both platforms gets both, and mobsfscan once.
+        survey.mobile.insert(Mobile::Ios);
+        let both = Semgrep.plan(&cfg, &survey);
+        assert!(both.args.iter().any(|a| a == "p/swift"));
+        assert_eq!(both.args.iter().filter(|a| *a == "p/mobsfscan").count(), 1);
+    }
 
     #[test]
     fn semgrep_loads_the_repository_own_rules_when_it_has_them() {
