@@ -6,6 +6,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `install.sh` downloads the release binary for the platform and verifies its SHA-256, so installing needs nothing but Docker. `--from-source` keeps the cargo build, and is the fallback where no binary is published.
+- A published binary for `aarch64-unknown-linux-gnu`, so ARM Linux no longer has to build from source.
+
+### Changed
+
+- The README's install section leads with the routes that need no toolchain: the script, the GHCR image and the release binaries, with the source build last. None of them were mentioned before.
+
 ## [0.1.0] — 2026-12-16
 
 First release.
