@@ -645,18 +645,28 @@ function renderProjectsTable() {
 
 // ----------------------------------------------------------------- scans --
 
+/// `passed` and `failed` are the quality gate's verdict, not the scan's. A
+/// column headed Status reading "failed" says the run broke, which is what
+/// `error` means and is a different thing entirely.
+function scanResult(status) {
+  if (status === 'passed') return 'gate passed';
+  if (status === 'failed') return 'gate failed';
+  if (status === 'error') return 'did not finish';
+  return status;
+}
+
 function renderScansTable() {
   const tbl = $('sc-table');
   tbl.replaceChildren();
   const head = document.createElement('thead');
-  head.append(trow(['Project', 'Status', 'Critical', 'High', 'Total', 'Engines', 'When'], true));
+  head.append(trow(['Project', 'Result', 'Critical', 'High', 'Total', 'Engines', 'When'], true));
   tbl.append(head);
   const body = document.createElement('tbody');
   for (const s of state.scans) {
     const running = s.status === 'running' || s.status === 'queued';
     const tr = trow([
       s.project,
-      running ? 'running' : s.status,
+      running ? 'running' : scanResult(s.status),
       s.counts.critical || '—',
       s.counts.high || '—',
       running ? '—' : totalOf(s.counts),
