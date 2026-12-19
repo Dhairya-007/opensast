@@ -106,6 +106,8 @@ pub struct Survey {
     pub languages: BTreeMap<String, usize>,
     pub files: usize,
     pub has_git: bool,
+    /// The repository ships its own Semgrep rules in `.opensast/rules`.
+    pub has_custom_rules: bool,
 }
 
 impl Survey {
@@ -122,6 +124,8 @@ impl Survey {
 pub fn survey(root: &Path) -> Survey {
     let mut s = Survey {
         has_git: root.join(".git").exists(),
+        // Checked directly: the walk below skips hidden directories.
+        has_custom_rules: root.join(".opensast").join("rules").is_dir(),
         ..Default::default()
     };
     // No depth cap. The skip list below keeps the walk away from the directories
@@ -215,6 +219,18 @@ mod tests {
             assert_eq!(language_for(ext), Some(lang), "extension .{ext}");
         }
         assert_eq!(language_for("unknown-extension"), None);
+    }
+
+    #[test]
+    fn notices_a_repository_with_its_own_rules() {
+        let dir = std::env::temp_dir().join(format!("opensast-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!survey(&dir).has_custom_rules);
+
+        std::fs::create_dir_all(dir.join(".opensast/rules")).unwrap();
+        assert!(survey(&dir).has_custom_rules);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
