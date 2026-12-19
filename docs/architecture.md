@@ -19,6 +19,8 @@ opensast scan ~/code/api
    │       │              repo rules from .opensast/rules, and rules OpenSAST
    │       │              stages into /out
    │       ├─ gitleaks    secrets, incl. git history  (no network)
+   │       ├─ trufflehog  secrets no vendor format     (no network: verification
+   │       │              describes                     is deliberately off)
    │       ├─ Trivy       dependency CVEs, IaC        (needs network: CVE database)
    │       ├─ OSV         lockfile CVEs               (needs network: OSV API)
    │       └─ Checkov     IaC and CI workflows        (no network; skips a tree
@@ -103,6 +105,7 @@ arbitrary and each is commented at its site:
 | SonarQube | Prefers the newer per-quality `impacts[SECURITY]` over the legacy severity; `BLOCKER`/`CRITICAL` → critical, `MAJOR` → high |
 | Semgrep | `ERROR` → high, promoted to critical when the rule metadata reports **both** high impact and high confidence |
 | gitleaks | Always critical. A committed credential is exploitable as soon as the repo is readable |
+| Trufflehog | Critical when the detector verified the credential against its provider, high otherwise. Verification is off by default, so in practice everything it reports is high — an unverified detector match is a strong signal, not a confirmed leak |
 | Trivy | Its own `CRITICAL`…`LOW` maps directly |
 | OSV | `database_specific.severity` when the record has one, otherwise the CVSS score of the group that lists this advisory. Unscored means medium, not harmless: OSV publishes real advisories with no vector |
 | Checkov | Medium. The open-source build leaves `severity` null because it is a paid-tier field, and a null grade is not the same as a safe one |
@@ -121,7 +124,8 @@ it.
 | Repository → analyzer | `/src` mounted read-only, `--cap-drop ALL`, `--security-opt no-new-privileges` |
 | Analyzer → network | `--network none` by default; opted into only by Semgrep, Trivy, OSV and the Sonar scanner, each with a comment saying why. Checkov runs with no network at all |
 | Findings → dashboard | DOM built with `createElement`/`textContent`; no `innerHTML` anywhere in `web/` |
-| Secrets → storage | gitleaks runs with `--redact`, so raw credentials never reach the database or a report |
+| Secrets → storage | gitleaks runs with `--redact`; Trufflehog's report carries the raw secret and the parser never reads that field. Either way a credential never reaches the database or a report |
+| Findings → Anthropic | Nothing leaves the machine unless `ANTHROPIC_API_KEY` is set and `explain` is run. What it sends is built field by field in `explain.rs`, not serialized from a `Finding` |
 | HTTP API → host | The scan endpoint mounts arbitrary host paths and has no auth, so `serve` is loopback-only and refuses other interfaces without `--allow-remote` |
 
 ## Adding an engine
