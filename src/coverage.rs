@@ -107,7 +107,11 @@ pub fn table() -> Vec<Coverage> {
             language: "kotlin",
             sonar: Depth::Partial,
             semgrep: Depth::Partial,
-            caveat: Some("Same build requirement as Java for SonarQube's deeper rules."),
+            caveat: Some(
+                "Same build requirement as Java for SonarQube's deeper rules. In an Android tree \
+                 Semgrep also runs the mobile packs, and OpenSAST's own manifest rules check \
+                 cleartext traffic, backup, debuggable builds and exported providers.",
+            ),
         },
         Coverage {
             language: "scala",
@@ -155,7 +159,20 @@ pub fn table() -> Vec<Coverage> {
             language: "swift",
             sonar: Depth::None,
             semgrep: Depth::Partial,
-            caveat: Some("SonarQube Community Edition has no Swift analyzer."),
+            caveat: Some(
+                "SonarQube Community Edition has no Swift analyzer. In an iOS tree Semgrep also \
+                 runs the mobile packs, which cover keychain misuse, ATS exceptions and insecure \
+                 local storage.",
+            ),
+        },
+        Coverage {
+            language: "dart",
+            sonar: Depth::None,
+            semgrep: Depth::Partial,
+            caveat: Some(
+                "No SonarQube analyzer. Semgrep's React Native pack runs on a Flutter tree, and \
+                 dependencies and secrets are covered as everywhere else.",
+            ),
         },
         Coverage {
             language: "shell",
