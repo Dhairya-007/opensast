@@ -31,9 +31,6 @@ use scan::ScanRequest;
 use sonar::Sonar;
 use store::Store;
 
-/// The Compose stack is baked into the binary so `opensast up` works from any
-/// directory, not just a checkout.
-
 /// One timestamp format everywhere: RFC 3339 in UTC, which sorts lexically and
 /// is what the database, the API and the reports all store.
 pub fn now() -> String {
