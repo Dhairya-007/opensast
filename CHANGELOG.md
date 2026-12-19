@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The SonarQube image is pinned to `sonarqube:26.12.0.136340-community`. It was the one analyzer on a moving tag, so the component holding every scan's history could change under an installation without anything in the project changing — the supply-chain problem this repository pins GitHub Actions by SHA to avoid. The pin is the image installations are already running, so nothing upgrades underneath them.
+
+### Fixed
+
+- `opensast up` claimed a generated admin password was "stored in config.json" before storing it. On the path where provisioning then fails, it never was, and the message read like a promise that had been kept.
+
 ## [0.2.1] — 2026-12-19
 
 ### Fixed
