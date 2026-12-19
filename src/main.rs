@@ -31,6 +31,33 @@ use scan::ScanRequest;
 use sonar::Sonar;
 use store::Store;
 
+/// Trivy names the root component after the path it scanned, which inside the
+/// container is `/src`. An SBOM handed to an auditor should name the project.
+fn name_the_project(body: &str, project: &str) -> String {
+    const MOUNT: &str = "/src";
+    let Ok(mut doc) = serde_json::from_str::<serde_json::Value>(body) else {
+        return body.to_string();
+    };
+
+    // CycloneDX keeps it under metadata; SPDX has a document name and a package.
+    for path in ["/metadata/component/name", "/name"] {
+        if let Some(slot) = doc.pointer_mut(path) {
+            if slot.as_str() == Some(MOUNT) {
+                *slot = serde_json::Value::String(project.to_string());
+            }
+        }
+    }
+    if let Some(packages) = doc.pointer_mut("/packages").and_then(|p| p.as_array_mut()) {
+        for pkg in packages {
+            if pkg.get("name").and_then(|n| n.as_str()) == Some(MOUNT) {
+                pkg["name"] = serde_json::Value::String(project.to_string());
+            }
+        }
+    }
+
+    serde_json::to_string_pretty(&doc).unwrap_or_else(|_| body.to_string())
+}
+
 /// One timestamp format everywhere: RFC 3339 in UTC, which sorts lexically and
 /// is what the database, the API and the reports all store.
 pub fn now() -> String {
@@ -119,6 +146,19 @@ enum Command {
     Scans {
         #[arg(long, default_value_t = 20)]
         limit: u32,
+    },
+    /// Write a software bill of materials for a repository.
+    ///
+    /// Lists every dependency the tree declares, in a format an auditor or a
+    /// downstream consumer can ingest. Increasingly something you are asked
+    /// for rather than something you choose to produce.
+    Sbom {
+        path: PathBuf,
+        #[arg(long, value_parser = ["cyclonedx", "spdx"], default_value = "cyclonedx")]
+        format: String,
+        /// Write here instead of stdout.
+        #[arg(long, short)]
+        out: Option<PathBuf>,
     },
     /// Show what each engine contributes.
     Engines,
@@ -581,6 +621,66 @@ async fn real_main() -> Result<()> {
             println!("\nall analyzer images are present");
         }
 
+        Command::Sbom { path, format, out } => {
+            docker::daemon_ready().await?;
+            let canonical = path
+                .canonicalize()
+                .with_context(|| format!("cannot read {}", path.display()))?;
+
+            // Trivy writes the SBOM here; the directory is thrown away afterwards.
+            let work = std::env::temp_dir().join(format!("opensast-sbom-{}", std::process::id()));
+            std::fs::create_dir_all(&work)?;
+            let (trivy_format, file) = match format.as_str() {
+                "spdx" => ("spdx-json", "sbom.spdx.json"),
+                _ => ("cyclonedx", "sbom.cdx.json"),
+            };
+
+            if out.is_some() {
+                eprintln!("building the {format} SBOM for {}…", canonical.display());
+            }
+            let result = docker::run_scanner(docker::ContainerRun {
+                image: &cfg.images.trivy,
+                source: &canonical,
+                out_dir: &work,
+                args: vec![
+                    "filesystem".into(),
+                    "--format".into(),
+                    trivy_format.into(),
+                    "--output".into(),
+                    format!("/out/{file}"),
+                    "--quiet".into(),
+                    "/src".into(),
+                ],
+                // Resolves package metadata.
+                network: Some("bridge"),
+                env: vec![("TRIVY_CACHE_DIR".into(), "/out/.trivy-cache".into())],
+                secret_env: vec![],
+            })
+            .await?;
+            let body = std::fs::read_to_string(work.join(file));
+            let _ = std::fs::remove_dir_all(&work);
+
+            if !result.ok() {
+                anyhow::bail!("trivy failed:\n{}", result.stderr.trim());
+            }
+            let body = body.with_context(|| format!("trivy wrote no {file}"))?;
+            let project = canonical
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "project".into());
+            let body = name_the_project(&body, &project);
+
+            match out {
+                Some(dest) => {
+                    std::fs::write(&dest, &body)
+                        .with_context(|| format!("writing {}", dest.display()))?;
+                    eprintln!("written to {}", dest.display());
+                }
+                // Straight to stdout so it can be piped into another tool.
+                None => print!("{body}"),
+            }
+        }
+
         Command::Languages => {
             println!(
                 "Every analyzer runs in a container, so none of these need a toolchain\n\
@@ -867,6 +967,33 @@ mod tests {
     fn truncate_is_char_safe() {
         assert_eq!(truncate("abc", 10), "abc");
         assert_eq!(truncate("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn sbom_names_the_project_not_the_container_mount() {
+        let cyclonedx = r#"{"bomFormat":"CycloneDX","metadata":{"component":{"name":"/src"}},
+            "components":[{"name":"Django"}]}"#;
+        let out = name_the_project(cyclonedx, "payments-api");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["metadata"]["component"]["name"], "payments-api");
+        assert_eq!(v["components"][0]["name"], "Django");
+
+        let spdx = r#"{"spdxVersion":"SPDX-2.3","name":"/src",
+            "packages":[{"name":"/src"},{"name":"Django"}]}"#;
+        let v: serde_json::Value =
+            serde_json::from_str(&name_the_project(spdx, "payments-api")).unwrap();
+        assert_eq!(v["name"], "payments-api");
+        assert_eq!(v["packages"][0]["name"], "payments-api");
+        assert_eq!(v["packages"][1]["name"], "Django");
+    }
+
+    #[test]
+    fn sbom_rename_leaves_anything_it_does_not_understand_alone() {
+        // A name that is not the mount, and a body that is not JSON at all.
+        let other = r#"{"metadata":{"component":{"name":"already-named"}}}"#;
+        let v: serde_json::Value = serde_json::from_str(&name_the_project(other, "x")).unwrap();
+        assert_eq!(v["metadata"]["component"]["name"], "already-named");
+        assert_eq!(name_the_project("not json", "x"), "not json");
     }
 
     #[test]
