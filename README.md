@@ -177,9 +177,15 @@ docker run --rm -p 127.0.0.1:7878:7878 \
   ghcr.io/dhairya-007/opensast
 ```
 
-Published for `linux/amd64` and `linux/arm64`. Mounting the Docker socket gives
-the container control of the host's daemon, which is root-equivalent — see
-[Security](#security) before using it on a machine where that matters.
+Published for `linux/amd64` and `linux/arm64`. Note `-p 127.0.0.1:7878:7878`:
+inside a container the dashboard binds `0.0.0.0`, because that is the only
+address a published port can reach, so what decides who can get to it is the
+host side of `-p`. Publishing it as `-p 7878:7878` puts an unauthenticated API
+that can read any file the process can read on your network.
+
+Mounting the Docker socket also gives the container control of the host's
+daemon, which is root-equivalent — see [Security](#security) before using it on
+a machine where that matters.
 
 **Binary** — from the [releases page](https://github.com/Dhairya-007/opensast/releases/latest),
 for x86_64 and ARM Linux and both macOS architectures. Each tarball ships a

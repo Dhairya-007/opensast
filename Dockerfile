@@ -48,6 +48,11 @@ RUN useradd --system --uid 10001 --create-home --home-dir /home/opensast opensas
     && chown opensast:opensast /state
 
 ENV OPENSAST_HOME=/state
+# Tells `serve` it is in a container, where 0.0.0.0 is the only address a
+# published port can reach. It does NOT relax the check for any other address,
+# and it is not --allow-remote: what controls exposure here is the host side of
+# `-p`, which this process cannot see. Publish to 127.0.0.1.
+ENV OPENSAST_CONTAINER=1
 VOLUME /state
 EXPOSE 7878
 

@@ -6,6 +6,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The published container image never started. Its `CMD` binds `0.0.0.0`, which is the only address a published port can reach, and `serve` refused any non-loopback address — so `docker run ghcr.io/dhairya-007/opensast` exited immediately, in 0.1.0 and 0.2.0 alike. `serve` now accepts `0.0.0.0` when the image marks itself with `OPENSAST_CONTAINER`, and warns that the host side of `-p` is what controls exposure. Every other non-loopback address still needs `--allow-remote`.
+
 ## [0.2.0] — 2026-12-19
 
 ### Added
