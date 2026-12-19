@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Trufflehog** as a seventh engine, for credentials that match no vendor token format. On a tree holding a private key, a GitHub token and a Postgres URL with the password inline, gitleaks found two and Trufflehog found all three. Verification is off: confirming a secret means sending it to the service it might belong to, which is the code owner's decision, not a scanner's default.
+
 - Four iOS `Info.plist` rules covering App Transport Security: ATS disabled app-wide, per-domain plain-HTTP exceptions, a minimum TLS version below 1.2, and forward secrecy turned off.
 
 - Mobile support: Android, iOS, Flutter and React Native trees are recognised by their marker files, and Semgrep's mobile rule packs run for them. OpenSAST also ships four Android manifest rules the registry packs do not cover — cleartext traffic, backup, debuggable builds and exported providers.
@@ -36,6 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The README's install section leads with the routes that need no toolchain: the script, the GHCR image and the release binaries, with the source build last. None of them were mentioned before.
 
 ### Fixed
+
+- Two secrets on consecutive lines could collapse into one finding. The line of slack that exists for multi-line credentials applies now only between findings no other engine has corroborated, and the same-line pass completes first, so the result no longer depends on the order the engines ran in.
 
 - The repository survey stopped at twelve directory levels, so files below that went uncounted in a deep monorepo.
 

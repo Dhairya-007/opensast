@@ -51,6 +51,7 @@ pub fn engine(id: EngineId) -> Box<dyn Engine> {
         EngineId::Trivy => Box::new(Trivy),
         EngineId::Osv => Box::new(Osv),
         EngineId::Checkov => Box::new(Checkov),
+        EngineId::Trufflehog => Box::new(Trufflehog),
         // SonarQube is not a container we run over /src the same way; it has its
         // own scanner plus a server API to read back. See `sonar.rs`.
         EngineId::Sonar => Box::new(Semgrep),
@@ -824,6 +825,99 @@ fn severity_of_check(check: &Value) -> Severity {
     }
 }
 
+// ------------------------------------------------------------- Trufflehog ---
+
+/// Credentials gitleaks does not have a rule for.
+///
+/// gitleaks matches the shapes of named tokens, which is precise and misses
+/// anything generic. On a tree holding a private key, a GitHub token and a
+/// Postgres URL with the password inline, gitleaks found the first two and
+/// Trufflehog found all three — the connection string is the kind of credential
+/// that leaks most often and matches no vendor's token format.
+pub struct Trufflehog;
+
+impl Engine for Trufflehog {
+    fn id(&self) -> EngineId {
+        EngineId::Trufflehog
+    }
+
+    fn purpose(&self) -> &'static str {
+        "Credentials in shapes no vendor defines: connection strings, generic tokens, private keys."
+    }
+
+    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
+        Plan {
+            image: cfg.images.trufflehog.clone(),
+            args: vec![
+                "filesystem".into(),
+                "/src".into(),
+                "--json".into(),
+                // Verification means sending every candidate credential to the
+                // service it might belong to. That is a decision for whoever
+                // owns the code, not a default a scanner should make for them.
+                "--no-verification".into(),
+            ],
+            network: None,
+            env: vec![],
+            // Findings go to stdout, one JSON object per line.
+            report_file: None,
+            ok_codes: vec![0],
+            staged_files: vec![],
+        }
+    }
+
+    fn parse(&self, raw: &str) -> Result<Vec<Finding>> {
+        let mut out = vec![];
+        for line in raw.lines().filter(|l| !l.trim().is_empty()) {
+            // One object per line, and a malformed line must not lose the rest.
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let detector = v["DetectorName"].as_str().unwrap_or("secret");
+            let verified = v["Verified"].as_bool().unwrap_or(false);
+            let location = &v["SourceMetadata"]["Data"]["Filesystem"];
+
+            let mut f = base(
+                EngineId::Trufflehog,
+                // A live credential is not the same finding as a likely one.
+                // Everything is unverified by default here, so grading those
+                // critical would drown the ones that are.
+                if verified {
+                    Severity::Critical
+                } else {
+                    Severity::High
+                },
+                rel(location["file"].as_str().unwrap_or_default()),
+                location["line"].as_u64().unwrap_or(0) as u32,
+            );
+            f.rule_id = format!("trufflehog.{}", detector.to_ascii_lowercase());
+            f.title = if verified {
+                format!("Verified {detector} credential committed")
+            } else {
+                format!("Possible {detector} credential committed")
+            };
+            f.description = format!(
+                "Trufflehog's {detector} detector matched here. {}",
+                if verified {
+                    "It was confirmed live against the provider."
+                } else {
+                    "It was not checked against the provider, so confirm it before acting."
+                }
+            );
+            f.remediation = Some(format!(
+                "Revoke the {detector} credential and issue a new one. Removing it from the \
+                 working tree is not enough: it stays in the history, and anyone who cloned \
+                 the repository already has it."
+            ));
+            f.cwe = vec!["CWE-798: Use of Hard-coded Credentials".into()];
+            f.category = Category::Secret;
+            // The raw secret is in the report and is deliberately not read.
+            out.push(finish(f));
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,6 +1006,34 @@ mod tests {
         assert_eq!(f[0].severity, Severity::Critical);
         assert_eq!(f[0].title, "Detected exec() of user input.");
         assert_eq!(f[0].cwe, vec!["CWE-95"]);
+    }
+
+    #[test]
+    fn parses_trufflehog_json_lines() {
+        let raw = concat!(
+            r#"{"DetectorName":"Postgres","Verified":false,"Raw":"postgres://u:p@h/db","#,
+            r#""SourceMetadata":{"Data":{"Filesystem":{"file":"/src/settings.py","line":1}}}}"#,
+            "\n",
+            r#"{"DetectorName":"Github","Verified":true,"Raw":"ghp_xxx","#,
+            r#""SourceMetadata":{"Data":{"Filesystem":{"file":"/src/settings.py","line":2}}}}"#,
+            "\nnot json at all\n",
+        );
+
+        let f = Trufflehog.parse(raw).unwrap();
+
+        assert_eq!(f.len(), 2, "a malformed line must not lose the others");
+        assert_eq!(f[0].file, "settings.py");
+        assert_eq!(f[0].severity, Severity::High);
+        assert_eq!(f[0].rule_id, "trufflehog.postgres");
+        assert_eq!(f[0].category, Category::Secret);
+        // Verified means confirmed live against the provider.
+        assert_eq!(f[1].severity, Severity::Critical);
+        assert!(f[1].title.starts_with("Verified"));
+        // The raw credential is in the report and must never reach storage.
+        for finding in &f {
+            assert!(!finding.description.contains("postgres://"));
+            assert!(finding.snippet.is_none());
+        }
     }
 
     #[test]

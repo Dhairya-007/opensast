@@ -45,6 +45,7 @@ pub enum EngineId {
     Trivy,
     Osv,
     Checkov,
+    Trufflehog,
 }
 
 impl EngineId {
@@ -56,6 +57,7 @@ impl EngineId {
             EngineId::Trivy => "trivy",
             EngineId::Osv => "osv",
             EngineId::Checkov => "checkov",
+            EngineId::Trufflehog => "trufflehog",
         }
     }
 
@@ -67,6 +69,7 @@ impl EngineId {
             EngineId::Trivy,
             EngineId::Osv,
             EngineId::Checkov,
+            EngineId::Trufflehog,
         ]
     }
 
@@ -78,6 +81,7 @@ impl EngineId {
             "trivy" => Some(EngineId::Trivy),
             "osv" | "osv-scanner" => Some(EngineId::Osv),
             "checkov" => Some(EngineId::Checkov),
+            "trufflehog" | "truffle" => Some(EngineId::Trufflehog),
             _ => None,
         }
     }

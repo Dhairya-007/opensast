@@ -120,6 +120,7 @@ for security, but three gaps matter if you are using it *as* your SAST tool:
 | --- | --- |
 | No taint analysis — it cannot follow untrusted input to a dangerous sink | **Semgrep** security rulesets (injection, SSRF, deserialization, path traversal) |
 | No meaningful secret detection | **gitleaks**, including the full git history, not just the working tree |
+| Secret detection limited to named token shapes | **Trufflehog** for the credentials that match no vendor's format — connection strings with the password inline, generic tokens, private keys |
 | No dependency (SCA) scanning, no IaC checks | **Trivy** for known-vulnerable dependencies and insecure infrastructure-as-code, and **OSV-Scanner** for lockfile vulnerabilities from the database the ecosystems publish to themselves, plus **Checkov** for infrastructure-as-code and CI workflows |
 
 Every one of those is free and open source. OpenSAST is the glue: one command,
@@ -153,7 +154,7 @@ one result set, one quality gate.
 
 The only requirement is [Docker](https://docs.docker.com/get-docker/), running.
 Every analyzer runs in a container OpenSAST pulls itself, so there is no
-Semgrep, Trivy, Gitleaks, OSV-Scanner, Checkov or Java to install.
+Semgrep, Trivy, Gitleaks, OSV-Scanner, Checkov, Trufflehog or Java to install.
 
 **Script** — downloads the release binary for your platform and checks its
 SHA-256:
@@ -446,7 +447,7 @@ jobs:
   "sonar_internal_url": "http://sonarqube:9000", // as seen from the scanner container
   "sonar_network": "opensast_default",       // Compose network the scanner joins
   "sonar_types": ["VULNERABILITY", "BUG"],   // code smells excluded by default
-  "engines": ["sonar", "semgrep", "gitleaks", "trivy", "osv", "checkov"],
+  "engines": ["sonar", "semgrep", "gitleaks", "trivy", "osv", "checkov", "trufflehog"],
   "gate": { "critical": 1, "high": 1, "medium": null, "low": null },
   "semgrep_rules": ["p/security-audit", "p/secrets", "p/owasp-top-ten"],
   "images": {
@@ -455,7 +456,8 @@ jobs:
     "gitleaks": "zricethezav/gitleaks:v8.21.2",
     "trivy": "aquasec/trivy:0.57.0",
     "osv": "ghcr.io/google/osv-scanner:v1.9.2",
-    "checkov": "bridgecrew/checkov:3.4.15"
+    "checkov": "bridgecrew/checkov:3.4.15",
+    "trufflehog": "trufflesecurity/trufflehog:3.99.9"
   }
 }
 ```
