@@ -1,0 +1,69 @@
+# Android manifest checks that the Semgrep registry packs do not cover.
+#
+# `p/mobsfscan` and `p/java` read Kotlin and Java well, and catch an exported
+# activity, but they say nothing about the application-level flags that decide
+# whether a device trusts the network, hands the app's data to adb, or ships a
+# debuggable build to production. Those are four of the most common findings in
+# any Android review, so OpenSAST ships rules for them itself.
+rules:
+  - id: android-cleartext-traffic-enabled
+    languages: [generic]
+    paths:
+      include: ["*AndroidManifest.xml"]
+    severity: ERROR
+    message: >-
+      usesCleartextTraffic is on, so the app may send traffic over plain HTTP.
+      Remove the attribute to take Android's default of HTTPS-only, or restrict
+      the exceptions with a network security configuration.
+    metadata:
+      cwe: ["CWE-319: Cleartext Transmission of Sensitive Information"]
+      owasp: ["A02:2021 - Cryptographic Failures"]
+      references:
+        - https://developer.android.com/privacy-and-security/security-config
+    pattern: android:usesCleartextTraffic="true"
+
+  - id: android-backup-allowed
+    languages: [generic]
+    paths:
+      include: ["*AndroidManifest.xml"]
+    severity: WARNING
+    message: >-
+      allowBackup is on, so anyone with adb access can copy the app's private
+      data off the device and restore modified data back into it. Set it to
+      false, or define backup rules that exclude anything sensitive.
+    metadata:
+      cwe: ["CWE-312: Cleartext Storage of Sensitive Information"]
+      references:
+        - https://developer.android.com/guide/topics/data/autobackup
+    pattern: android:allowBackup="true"
+
+  - id: android-debuggable-build
+    languages: [generic]
+    paths:
+      include: ["*AndroidManifest.xml"]
+    severity: ERROR
+    message: >-
+      debuggable is set in the manifest, which attaches a debugger to a release
+      build and exposes the app's memory and data. Let the build type set this
+      rather than hardcoding it.
+    metadata:
+      cwe: ["CWE-489: Active Debug Code"]
+      owasp: ["A05:2021 - Security Misconfiguration"]
+    pattern: android:debuggable="true"
+
+  - id: android-exported-provider
+    languages: [generic]
+    paths:
+      include: ["*AndroidManifest.xml"]
+    severity: ERROR
+    message: >-
+      An exported content provider is reachable by every other app on the
+      device. Set exported to false if it is only used internally, or guard it
+      with a signature-level permission.
+    metadata:
+      cwe: ["CWE-926: Improper Export of Android Application Components"]
+      references:
+        - https://developer.android.com/guide/topics/manifest/provider-element
+    patterns:
+      - pattern-inside: <provider ... />
+      - pattern: android:exported="true"

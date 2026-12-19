@@ -28,6 +28,8 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs \
 
 COPY src ./src
 COPY web ./web
+# Rules baked into the binary with include_str!; the build fails without them.
+COPY rules ./rules
 # Touch so cargo does not reuse the stub's fingerprint.
 RUN touch src/main.rs && cargo build --release --locked
 

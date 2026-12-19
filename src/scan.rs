@@ -73,13 +73,21 @@ pub async fn run(
     let survey = detect::survey(&source);
     let langs = survey.ranked();
     store.set_languages(scan_id, &langs).await?;
+    // Naming the platform matters: it is why the mobile rule packs ran, and
+    // without it a reader cannot tell whether they did.
+    let platforms: Vec<&str> = survey.mobile.iter().map(|m| m.as_str()).collect();
     log(&format!(
-        "surveyed {} files; languages: {}",
+        "surveyed {} files; languages: {}{}",
         survey.files,
         if langs.is_empty() {
             "none recognized".to_string()
         } else {
             langs.join(", ")
+        },
+        if platforms.is_empty() {
+            String::new()
+        } else {
+            format!("; mobile: {}", platforms.join(", "))
         }
     ))
     .await;
