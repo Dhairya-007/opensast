@@ -24,6 +24,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `docs/architecture.md` covers the six engines, the severity rules for OSV and Checkov, `staged_files`, and the three mistakes that have actually been made when adding an engine.
 - The scans table heads its verdict column **Result** and reads "gate passed" / "gate failed" / "did not finish". "failed" under a column headed Status said the run broke, which is what `error` means.
 
 - The README opens with a real scan: the actual console output, the engine list, and the line showing 175 raw findings merged into 84.
