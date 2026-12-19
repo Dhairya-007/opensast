@@ -80,6 +80,26 @@ fn language_for(ext: &str) -> Option<&'static str> {
     })
 }
 
+/// Files identified by name rather than extension.
+fn language_for_name(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "dockerfile" | "containerfile" => "dockerfile",
+        "makefile" => "make",
+        "jenkinsfile" => "groovy",
+        "gemfile" | "rakefile" => "ruby",
+        "podfile" => "ruby",
+        "brewfile" => "ruby",
+        _ => {
+            // `Dockerfile.prod`, `dockerfile.dev` and the like.
+            if name.starts_with("dockerfile.") {
+                "dockerfile"
+            } else {
+                return None;
+            }
+        }
+    })
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Survey {
     /// Language to file count, so callers can report the dominant one.
@@ -126,12 +146,15 @@ pub fn survey(root: &Path) -> Survey {
             continue;
         }
         s.files += 1;
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         let ext = entry
             .path()
             .extension()
             .map(|e| e.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if let Some(lang) = language_for(&ext) {
+        // Some of the files most worth scanning have no extension at all.
+        let lang = language_for_name(&name).or_else(|| language_for(&ext));
+        if let Some(lang) = lang {
             *s.languages.entry(lang.to_string()).or_insert(0) += 1;
         }
     }
@@ -192,5 +215,15 @@ mod tests {
             assert_eq!(language_for(ext), Some(lang), "extension .{ext}");
         }
         assert_eq!(language_for("unknown-extension"), None);
+    }
+
+    #[test]
+    fn names_files_that_have_no_extension() {
+        assert_eq!(language_for_name("dockerfile"), Some("dockerfile"));
+        assert_eq!(language_for_name("containerfile"), Some("dockerfile"));
+        assert_eq!(language_for_name("dockerfile.prod"), Some("dockerfile"));
+        assert_eq!(language_for_name("jenkinsfile"), Some("groovy"));
+        assert_eq!(language_for_name("gemfile"), Some("ruby"));
+        assert_eq!(language_for_name("readme"), None);
     }
 }

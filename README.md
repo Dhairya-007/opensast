@@ -25,7 +25,7 @@ for security, but three gaps matter if you are using it *as* your SAST tool:
 | --- | --- |
 | No taint analysis — it cannot follow untrusted input to a dangerous sink | **Semgrep** security rulesets (injection, SSRF, deserialization, path traversal) |
 | No meaningful secret detection | **gitleaks**, including the full git history, not just the working tree |
-| No dependency (SCA) scanning, no IaC checks | **Trivy** for known-vulnerable dependencies and insecure infrastructure-as-code, and **OSV-Scanner** for lockfile vulnerabilities from the database the ecosystems publish to themselves |
+| No dependency (SCA) scanning, no IaC checks | **Trivy** for known-vulnerable dependencies and insecure infrastructure-as-code, and **OSV-Scanner** for lockfile vulnerabilities from the database the ecosystems publish to themselves, plus **Checkov** for infrastructure-as-code and CI workflows |
 
 Every one of those is free and open source. OpenSAST is the glue: one command,
 one result set, one quality gate.
@@ -58,7 +58,7 @@ one result set, one quality gate.
 
 The only requirement is [Docker](https://docs.docker.com/get-docker/), running.
 Every analyzer runs in a container OpenSAST pulls itself, so there is no
-Semgrep, Trivy, Gitleaks, OSV-Scanner or Java to install.
+Semgrep, Trivy, Gitleaks, OSV-Scanner, Checkov or Java to install.
 
 **Script** — downloads the release binary for your platform and checks its
 SHA-256:
@@ -281,7 +281,7 @@ jobs:
   "sonar_internal_url": "http://sonarqube:9000", // as seen from the scanner container
   "sonar_network": "opensast_default",       // Compose network the scanner joins
   "sonar_types": ["VULNERABILITY", "BUG"],   // code smells excluded by default
-  "engines": ["sonar", "semgrep", "gitleaks", "trivy", "osv"],
+  "engines": ["sonar", "semgrep", "gitleaks", "trivy", "osv", "checkov"],
   "gate": { "critical": 1, "high": 1, "medium": null, "low": null },
   "semgrep_rules": ["p/security-audit", "p/secrets", "p/owasp-top-ten"],
   "images": {
@@ -289,7 +289,8 @@ jobs:
     "semgrep": "semgrep/semgrep:1.97.0",
     "gitleaks": "zricethezav/gitleaks:v8.21.2",
     "trivy": "aquasec/trivy:0.57.0",
-    "osv": "ghcr.io/google/osv-scanner:v1.9.2"
+    "osv": "ghcr.io/google/osv-scanner:v1.9.2",
+    "checkov": "bridgecrew/checkov:3.4.15"
   }
 }
 ```
