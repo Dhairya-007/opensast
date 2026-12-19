@@ -8,6 +8,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Repository-local Semgrep rules: anything in `.opensast/rules/` runs with every scan, so a codebase can encode its own banned APIs and required wrappers. The rules are checked in with the code and reviewed like it.
+
 - **Checkov** as a sixth engine: infrastructure-as-code and CI workflow misconfiguration across Terraform, CloudFormation, Kubernetes, Helm, ARM, Bicep, Serverless and GitHub Actions. It runs only where the repository actually contains infrastructure.
 - The survey now recognises files identified by name rather than extension — `Dockerfile`, `Containerfile`, `Jenkinsfile`, `Gemfile` and the like.
 

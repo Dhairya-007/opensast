@@ -166,6 +166,9 @@ fn base(engine: EngineId, severity: Severity, file: String, line: u32) -> Findin
 
 /// Real taint-tracking rules: injection, SSRF, deserialization, path traversal.
 /// This is the single biggest gap in Community Edition.
+/// Where a repository's own rules live, as the container sees them.
+const CUSTOM_RULES_DIR: &str = "/src/.opensast/rules";
+
 pub struct Semgrep;
 
 impl Engine for Semgrep {
@@ -177,13 +180,22 @@ impl Engine for Semgrep {
         "Taint-tracking security rules (injection, SSRF, deserialization) that Community Edition does not ship."
     }
 
-    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
+    fn plan(&self, cfg: &Config, survey: &Survey) -> Plan {
         let mut args = vec!["semgrep".into(), "scan".into()];
         for r in &cfg.semgrep_rules {
             args.push("--config".into());
             args.push(r.clone());
         }
+        // Rules the repository ships itself. The tree is already mounted at
+        // /src, so they need no mount of their own.
+        if survey.has_custom_rules {
+            args.push("--config".into());
+            args.push(CUSTOM_RULES_DIR.into());
+        }
         args.extend([
+            // The rule files are rules, not code to be analysed.
+            "--exclude".into(),
+            ".opensast".into(),
             "--json".into(),
             "--output".into(),
             "/out/semgrep.json".into(),
@@ -714,6 +726,21 @@ fn severity_of_check(check: &Value) -> Severity {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn semgrep_loads_the_repository_own_rules_when_it_has_them() {
+        let cfg = Config::default();
+        let mut survey = Survey::default();
+
+        let without = Semgrep.plan(&cfg, &survey);
+        assert!(!without.args.iter().any(|a| a == CUSTOM_RULES_DIR));
+
+        survey.has_custom_rules = true;
+        let with = Semgrep.plan(&cfg, &survey);
+        assert!(with.args.iter().any(|a| a == CUSTOM_RULES_DIR));
+        // The rule files themselves must not be scanned as if they were code.
+        assert!(with.args.iter().any(|a| a == ".opensast"));
+    }
 
     #[test]
     fn parses_semgrep_report() {

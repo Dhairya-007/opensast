@@ -207,6 +207,33 @@ repos:
       - id: opensast-secrets
 ```
 
+## Your own rules
+
+Drop Semgrep rule files in `.opensast/rules/` and they run with everything else — no configuration, no flags:
+
+```yaml
+# .opensast/rules/no-eval.yml
+rules:
+  - id: house-rule-no-eval
+    languages: [python]
+    severity: ERROR
+    message: This codebase does not allow eval(); use a parser instead.
+    metadata:
+      cwe: ["CWE-95: Improper Neutralization of Directives in Dynamically Evaluated Code"]
+    pattern: eval(...)
+```
+
+```
+high  semgrep  This codebase does not allow eval(); use a parser instead.
+      app.py:2 (opensast.rules.house-rule-no-eval)
+```
+
+This is the thing a commercial tool charges for: encoding the rules that are specific to *your* codebase — a banned API, an internal auth helper that must wrap every handler, a deprecated crypto wrapper nobody should call again.
+
+The directory is checked into the repository, so the rules travel with the code and are reviewed like it. They run in the same pass as the registry packs, and the rule files themselves are excluded from analysis. Rules are written in [Semgrep's syntax](https://semgrep.dev/docs/writing-rules/overview); `metadata.cwe` and `metadata.owasp` are picked up and shown with the finding.
+
+To share rules across repositories, point `semgrep_rules` in the config at a registry pack or a URL — see [Configuration](#configuration).
+
 ## Accepting known findings
 
 No team adopting a SAST tool on an existing codebase can clear the backlog at
