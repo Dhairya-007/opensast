@@ -128,7 +128,7 @@ impl Sonar {
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
         bail!(
-            "SonarQube did not come up within {}s. Check `docker compose logs sonarqube` — on Linux \
+            "SonarQube did not come up within {}s. Check `docker logs opensast-sonarqube` — on Linux \
              it usually means vm.max_map_count is too low for Elasticsearch.",
             timeout.as_secs()
         )

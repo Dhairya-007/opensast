@@ -28,7 +28,6 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs \
 
 COPY src ./src
 COPY web ./web
-COPY docker-compose.yml ./
 # Touch so cargo does not reuse the stub's fingerprint.
 RUN touch src/main.rs && cargo build --release --locked
 
