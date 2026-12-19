@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use walkdir::WalkDir;
 
@@ -108,6 +108,40 @@ pub struct Survey {
     pub has_git: bool,
     /// The repository ships its own Semgrep rules in `.opensast/rules`.
     pub has_custom_rules: bool,
+    /// Mobile platforms the tree builds for, by marker file.
+    pub mobile: BTreeSet<Mobile>,
+}
+
+/// A mobile platform, identified by the files its toolchain requires.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Mobile {
+    Android,
+    Ios,
+    Flutter,
+    ReactNative,
+}
+
+impl Mobile {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Mobile::Android => "android",
+            Mobile::Ios => "ios",
+            Mobile::Flutter => "flutter",
+            Mobile::ReactNative => "react-native",
+        }
+    }
+}
+
+/// The file that gives a mobile platform away. Named files only — an extension
+/// is not enough, since Kotlin and Swift are both written off-device too.
+fn mobile_marker(name: &str) -> Option<Mobile> {
+    Some(match name {
+        "androidmanifest.xml" | "gradlew" => Mobile::Android,
+        "info.plist" | "podfile" | "project.pbxproj" => Mobile::Ios,
+        "pubspec.yaml" | "pubspec.yml" => Mobile::Flutter,
+        "metro.config.js" | "react-native.config.js" => Mobile::ReactNative,
+        _ => return None,
+    })
 }
 
 impl Survey {
@@ -160,6 +194,9 @@ pub fn survey(root: &Path) -> Survey {
         let lang = language_for_name(&name).or_else(|| language_for(&ext));
         if let Some(lang) = lang {
             *s.languages.entry(lang.to_string()).or_insert(0) += 1;
+        }
+        if let Some(platform) = mobile_marker(&name) {
+            s.mobile.insert(platform);
         }
     }
     s
@@ -219,6 +256,33 @@ mod tests {
             assert_eq!(language_for(ext), Some(lang), "extension .{ext}");
         }
         assert_eq!(language_for("unknown-extension"), None);
+    }
+
+    #[test]
+    fn recognises_mobile_projects_by_their_marker_files() {
+        assert_eq!(mobile_marker("androidmanifest.xml"), Some(Mobile::Android));
+        assert_eq!(mobile_marker("gradlew"), Some(Mobile::Android));
+        assert_eq!(mobile_marker("info.plist"), Some(Mobile::Ios));
+        assert_eq!(mobile_marker("podfile"), Some(Mobile::Ios));
+        assert_eq!(mobile_marker("pubspec.yaml"), Some(Mobile::Flutter));
+        assert_eq!(mobile_marker("metro.config.js"), Some(Mobile::ReactNative));
+        // A .kt file is not evidence: Kotlin is written for servers too.
+        assert_eq!(mobile_marker("main.kt"), None);
+    }
+
+    #[test]
+    fn surveys_an_android_tree_as_android() {
+        let dir = std::env::temp_dir().join(format!("opensast-android-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("app/src/main")).unwrap();
+        std::fs::write(dir.join("app/src/main/AndroidManifest.xml"), "<manifest/>").unwrap();
+        std::fs::write(dir.join("app/src/main/Main.kt"), "fun main() {}").unwrap();
+
+        let s = survey(&dir);
+        assert!(s.mobile.contains(&Mobile::Android));
+        assert!(!s.mobile.contains(&Mobile::Ios));
+        assert_eq!(s.languages.get("kotlin"), Some(&1));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
