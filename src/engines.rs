@@ -485,6 +485,10 @@ impl Engine for Osv {
                 "--output".into(),
                 "/out/osv.json".into(),
                 "--recursive".into(),
+                // Without this it tries to apply the repo's .gitignore, fails to
+                // resolve paths against the read-only mount, and prints an error
+                // per file. Exclusions are `.opensast-ignore`'s job anyway.
+                "--no-ignore".into(),
                 "/src".into(),
             ],
             // Resolves package versions against the OSV API.
@@ -553,19 +557,28 @@ fn severity_of(vuln: &Value, groups: &Value) -> Severity {
     if let Some(label) = vuln["database_specific"]["severity"].as_str() {
         return Severity::parse(label);
     }
-    // Otherwise fall back to the group's worst CVSS base score.
+    // Otherwise use the CVSS score of the group *this* record belongs to. Taking
+    // the package's worst score would give every unscored advisory in a badly
+    // outdated dependency the rating of its most serious one.
+    let id = vuln["id"].as_str().unwrap_or_default();
     let score = groups
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|g| g["max_severity"].as_str())
-        .filter_map(|s| s.parse::<f64>().ok())
-        .fold(f64::NAN, f64::max);
+        .find(|g| {
+            g["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|x| x.as_str() == Some(id))
+        })
+        .and_then(|g| g["max_severity"].as_str())
+        .and_then(|s| s.parse::<f64>().ok());
     match score {
-        s if s >= 9.0 => Severity::Critical,
-        s if s >= 7.0 => Severity::High,
-        s if s >= 4.0 => Severity::Medium,
-        s if s > 0.0 => Severity::Low,
+        Some(s) if s >= 9.0 => Severity::Critical,
+        Some(s) if s >= 7.0 => Severity::High,
+        Some(s) if s >= 4.0 => Severity::Medium,
+        Some(s) if s > 0.0 => Severity::Low,
         // Unscored is not the same as harmless: OSV publishes plenty of real
         // advisories without a CVSS vector.
         _ => Severity::Medium,
@@ -810,6 +823,22 @@ mod tests {
           {"package":{"name":"x","version":"1"},
            "vulnerabilities":[{"id":"RUSTSEC-0000-0000"}],"groups":[]}]}]}"#;
         assert_eq!(Osv.parse(unscored).unwrap()[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn osv_scores_each_advisory_from_its_own_group() {
+        // One outdated package, two advisories: a 9.8 and a 5.3, neither labelled.
+        // Reading the package's worst score would call both critical.
+        let raw = r#"{"results":[{"source":{"path":"/src/requirements.txt"},"packages":[
+          {"package":{"name":"django","version":"2.2.0","ecosystem":"PyPI"},
+           "vulnerabilities":[{"id":"PYSEC-A"},{"id":"PYSEC-B"}],
+           "groups":[{"ids":["PYSEC-A"],"max_severity":"9.8"},
+                     {"ids":["PYSEC-B"],"max_severity":"5.3"}]}]}]}"#;
+
+        let f = Osv.parse(raw).unwrap();
+
+        assert_eq!(f[0].severity, Severity::Critical);
+        assert_eq!(f[1].severity, Severity::Medium);
     }
 
     #[test]
