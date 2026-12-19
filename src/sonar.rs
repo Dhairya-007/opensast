@@ -151,7 +151,10 @@ impl Sonar {
             Some(p) => p.clone(),
             None => {
                 let p = random_password();
-                log("generated a new admin password (stored in config.json)");
+                // Not "stored in config.json" — that happens below, and only
+                // if the change succeeds. Saying it here reads like a promise
+                // the failure path does not keep.
+                log("generated a new admin password");
                 cfg.sonar_password = Some(p.clone());
                 p
             }

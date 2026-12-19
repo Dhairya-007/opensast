@@ -167,7 +167,12 @@ async fn docker_with_env(args: &[String], env: &[(String, String)]) -> Result<Ou
 pub const NETWORK: &str = "opensast_default";
 pub const SONAR_CONTAINER: &str = "opensast-sonarqube";
 pub const DB_CONTAINER: &str = "opensast-db";
-pub const SONAR_IMAGE: &str = "sonarqube:community";
+/// Pinned like every other analyzer image. `sonarqube:community` is a moving
+/// tag, so leaving it floating meant the one component holding all the scan
+/// history could change under an installation without anything in the project
+/// changing — which is the supply-chain problem this repo pins GitHub Actions
+/// by SHA to avoid.
+pub const SONAR_IMAGE: &str = "sonarqube:26.12.0.136340-community";
 pub const DB_IMAGE: &str = "postgres:16-alpine";
 
 /// Volumes, in the order it is safe to delete them.

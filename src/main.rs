@@ -1114,7 +1114,10 @@ mod tests {
 
     #[test]
     fn stack_names_match_what_compose_used_to_create() {
-        assert_eq!(docker::SONAR_IMAGE, "sonarqube:community");
+        // Pinned, like every other analyzer image: a moving tag can change the
+        // component holding all the scan history without anything here changing.
+        assert!(docker::SONAR_IMAGE.starts_with("sonarqube:"));
+        assert_ne!(docker::SONAR_IMAGE, "sonarqube:community");
         assert_eq!(docker::NETWORK, "opensast_default");
         // The scanner joins this network by name to reach the server.
         assert!(docker::VOLUMES.iter().all(|v| v.starts_with("opensast_")));
