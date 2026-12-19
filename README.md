@@ -286,6 +286,38 @@ repos:
       - id: opensast-secrets
 ```
 
+## Mobile apps
+
+An Android, iOS, Flutter or React Native tree is recognised by the files its toolchain requires — `AndroidManifest.xml`, `gradlew`, `Info.plist`, `Podfile`, `pubspec.yaml`, `metro.config.js` — not by counting `.kt` or `.swift` files, which are written for servers too. When those markers are there, Semgrep also runs the mobile rule packs (`p/mobsfscan`, `p/kotlin`, `p/swift`, `p/react-native`).
+
+Those packs read code well, but say nothing about the manifest flags that decide whether the app trusts plain HTTP or ships debuggable, so OpenSAST carries four rules for them:
+
+| Rule | What it catches |
+| --- | --- |
+| `opensast.android-cleartext-traffic-enabled` | `usesCleartextTraffic="true"` — the app may send traffic over plain HTTP |
+| `opensast.android-debuggable-build` | `debuggable="true"` in the manifest rather than left to the build type |
+| `opensast.android-exported-provider` | A content provider reachable by every other app on the device |
+| `opensast.android-backup-allowed` | `allowBackup="true"` — adb can copy private data off the device |
+
+```console
+$ opensast scan ./android-app --engines semgrep
+ INFO surveyed 3 files; languages: kotlin, xml
+ INFO semgrep reported 8 finding(s)
+
+8 finding(s): 0 critical, 4 high, 4 medium, 0 low, 0 info
+
+  high  semgrep  usesCleartextTraffic is on, so the app may send traffic over plain HTTP…
+        app/src/main/AndroidManifest.xml:4 (opensast.android-cleartext-traffic-enabled)
+  high  semgrep  debuggable is set in the manifest, which attaches a debugger to a release build…
+        app/src/main/AndroidManifest.xml:4 (opensast.android-debuggable-build)
+  high  semgrep  An exported content provider is reachable by every other app on the device…
+        app/src/main/AndroidManifest.xml:6 (opensast.android-exported-provider)
+  high  semgrep  Weak Encryption algorithm used
+        app/src/main/java/com/example/Main.kt:11 (mobsf.mobsfscan.kotlin.crypto.android_kotlin_weak_ciphers)
+```
+
+This is source analysis. Decompiling a built `.apk` or `.ipa` is a different job and OpenSAST does not do it.
+
 ## Your own rules
 
 Drop Semgrep rule files in `.opensast/rules/` and they run with everything else — no configuration, no flags:
