@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -163,7 +164,15 @@ impl Finding {
         // Bucket the line so a one-line shift from an unrelated edit above does
         // not look like a brand new finding.
         h.update((self.line / 5).to_string().as_bytes());
-        self.fingerprint = format!("{:x}", h.finalize())[..16].to_string();
+        // digest 0.11 returns an `Array`, which no longer implements `LowerHex`. Encoding the
+        // eight bytes the fingerprint uses by hand keeps the value byte-for-byte what it was, so
+        // findings already stored stay matched to the ones found on the next scan.
+        let digest = h.finalize();
+        let mut hex = String::with_capacity(16);
+        for byte in &digest[..8] {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        self.fingerprint = hex;
     }
 }
 
@@ -298,6 +307,16 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprints_keep_their_historical_value() {
+        // Pinned against the pre-digest-0.11 output: the fingerprint is the primary key for a
+        // finding across scans, so a change here silently orphans every row already stored.
+        let mut f = finding("src/app.py", "python.lang.security.S2076", 42);
+        f.compute_fingerprint();
+        assert_eq!(f.fingerprint, "1c56c9c20bbcdf5e");
+        assert_eq!(f.fingerprint.len(), 16);
+    }
 
     fn finding(file: &str, rule: &str, line: u32) -> Finding {
         let mut f = Finding {

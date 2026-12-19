@@ -3,8 +3,15 @@
 #
 #   ./install.sh
 #
-# Checks what this machine is missing, tells you exactly how to fix it, builds
-# OpenSAST and runs the first-time setup.
+#   ./install.sh --from-source
+#
+# Checks what this machine is missing, tells you exactly how to fix it,
+# installs OpenSAST and runs the first-time setup.
+#
+# By default it downloads the release binary for this platform and verifies its
+# checksum, so nothing but Docker is needed. Pass --from-source to build with
+# cargo instead, which is also the automatic fallback when no binary is
+# published for the platform.
 #
 # It never installs anything with sudo on your behalf. It prints the command
 # and asks; a script that silently runs package managers as root is not worth
@@ -17,6 +24,16 @@ if [ -t 1 ]; then
   BOLD=$(printf '\033[1m'); DIM=$(printf '\033[2m'); RED=$(printf '\033[31m')
   GREEN=$(printf '\033[32m'); YELLOW=$(printf '\033[33m'); RESET=$(printf '\033[0m')
 fi
+
+REPO=Dhairya-007/opensast
+FROM_SOURCE=0
+for arg in "$@"; do
+  case "$arg" in
+    --from-source) FROM_SOURCE=1 ;;
+    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'unknown option: %s\n' "$arg" >&2; exit 2 ;;
+  esac
+done
 
 say()  { printf '%s\n' "$*"; }
 ok()   { printf '  %sok%s    %s\n' "$GREEN" "$RESET" "$*"; }
@@ -125,42 +142,124 @@ else
   MISSING=1
 fi
 
-# ------------------------------------------------------------------- rust --
-step "Rust toolchain"
-if have cargo; then
-  ok "cargo $(cargo --version 2>/dev/null | awk '{print $2}')"
-else
-  bad "cargo not found — needed to build OpenSAST from source"
-  say "        Install it with:"
-  say "          ${BOLD}curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh${RESET}"
-  if confirm "Install the Rust toolchain now?"; then
-    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
-    # shellcheck disable=SC1090
-    . "$HOME/.cargo/env" 2>/dev/null || PATH="$HOME/.cargo/bin:$PATH"
-    export PATH
-    have cargo && ok "cargo installed" || MISSING=1
-  else
+# ---------------------------------------------------------------- target --
+# Which release artifact fits this machine. Empty means none is published and
+# the only way in is a source build.
+ARCH="$(uname -m)"
+TARGET=''
+case "$PLATFORM:$ARCH" in
+  macos:arm64|macos:aarch64) TARGET=aarch64-apple-darwin ;;
+  macos:x86_64)              TARGET=x86_64-apple-darwin ;;
+  linux:x86_64|linux:amd64)  TARGET=x86_64-unknown-linux-gnu ;;
+  linux:aarch64|linux:arm64) TARGET=aarch64-unknown-linux-gnu ;;
+esac
+
+if [ "$FROM_SOURCE" -eq 0 ] && [ -z "$TARGET" ]; then
+  warn "no release binary for $PLATFORM/$ARCH — building from source instead"
+  FROM_SOURCE=1
+fi
+
+# Verifying the download is not optional: it is a binary that will be run.
+sha256_of() {
+  if have sha256sum; then sha256sum "$1" | awk '{print $1}'
+  elif have shasum; then shasum -a 256 "$1" | awk '{print $1}'
+  else return 1
+  fi
+}
+
+# --------------------------------------------------------------- install --
+if [ "$FROM_SOURCE" -eq 0 ]; then
+  step "Downloading OpenSAST"
+  if ! have curl; then
+    bad "curl not found — needed to download the release"
     MISSING=1
   fi
-fi
+  if ! sha256_of /dev/null >/dev/null 2>&1; then
+    bad "no sha256sum or shasum — the download cannot be verified, so it will not be used"
+    MISSING=1
+  fi
+  if [ "$MISSING" -ne 0 ]; then
+    say "\n${RED}Not ready yet.${RESET} Fix the items above, then run ./install.sh again."
+    exit 1
+  fi
 
-# -------------------------------------------------------------------- git --
-step "git"
-if have git; then ok "$(git --version)"; else
-  bad "git not found — needed to clone repositories by URL"
-  MISSING=1
-fi
+  BASE="https://github.com/$REPO/releases/latest/download"
+  TMP="$(mktemp -d)"
+  trap 'rm -rf "$TMP"' EXIT
 
-if [ "$MISSING" -ne 0 ]; then
-  say "\n${RED}Not ready yet.${RESET} Fix the items above, then run ./install.sh again."
-  exit 1
-fi
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP/opensast.tar.gz" \
+    "$BASE/opensast-$TARGET.tar.gz" \
+    || { bad "could not download opensast-$TARGET.tar.gz"; exit 1; }
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$TMP/opensast.sha256" \
+    "$BASE/opensast-$TARGET.sha256" \
+    || { bad "could not download the checksum"; exit 1; }
 
-# ------------------------------------------------------------------ build --
-step "Building OpenSAST"
-cargo build --release --locked
-BIN="$(pwd)/target/release/opensast"
-ok "built $BIN"
+  WANT="$(awk '{print $1}' "$TMP/opensast.sha256")"
+  GOT="$(sha256_of "$TMP/opensast.tar.gz")"
+  if [ "$WANT" != "$GOT" ]; then
+    bad "checksum mismatch — refusing to install"
+    say "        expected $WANT"
+    say "        got      $GOT"
+    exit 1
+  fi
+  ok "checksum verified"
+
+  tar xzf "$TMP/opensast.tar.gz" -C "$TMP"
+  chmod +x "$TMP/opensast"
+
+  # /usr/local/bin needs root on most machines; fall back to a user directory
+  # rather than asking for sudo.
+  if [ -w /usr/local/bin ]; then
+    DEST=/usr/local/bin
+  else
+    DEST="$HOME/.local/bin"
+    mkdir -p "$DEST"
+  fi
+  mv "$TMP/opensast" "$DEST/opensast"
+  BIN="$DEST/opensast"
+  ok "installed $BIN ($("$BIN" --version 2>/dev/null || echo unknown))"
+
+  case ":$PATH:" in
+    *":$DEST:"*) ;;
+    *) warn "$DEST is not on your PATH — add it, or run $BIN directly" ;;
+  esac
+else
+  # ------------------------------------------------------------------- rust --
+  step "Rust toolchain"
+  if have cargo; then
+    ok "cargo $(cargo --version 2>/dev/null | awk '{print $2}')"
+  else
+    bad "cargo not found — needed to build OpenSAST from source"
+    say "        Install it with:"
+    say "          ${BOLD}curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh${RESET}"
+    if confirm "Install the Rust toolchain now?"; then
+      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path
+      # shellcheck disable=SC1090,SC1091
+      . "$HOME/.cargo/env" 2>/dev/null || PATH="$HOME/.cargo/bin:$PATH"
+      export PATH
+      have cargo && ok "cargo installed" || MISSING=1
+    else
+      MISSING=1
+    fi
+  fi
+
+  # -------------------------------------------------------------------- git --
+  step "git"
+  if have git; then ok "$(git --version)"; else
+    bad "git not found — needed to clone repositories by URL"
+    MISSING=1
+  fi
+
+  if [ "$MISSING" -ne 0 ]; then
+    say "\n${RED}Not ready yet.${RESET} Fix the items above, then run ./install.sh again."
+    exit 1
+  fi
+
+  step "Building OpenSAST"
+  cargo build --release --locked
+  BIN="$(pwd)/target/release/opensast"
+  ok "built $BIN"
+fi
 
 step "First-time setup"
 say "${DIM}Downloads the analyzer images (about 1.5 GB) and starts SonarQube.${RESET}"
@@ -174,4 +273,6 @@ say "\n${GREEN}Done.${RESET}"
 say "  Scan a repo:   ${BOLD}$BIN scan /path/to/repo${RESET}"
 say "  Dashboard:     ${BOLD}$BIN serve${RESET}  then open http://127.0.0.1:7878"
 say "  Pre-commit:    ${BOLD}$BIN hook install${RESET}"
-say "\n  Add to your PATH:  ${DIM}sudo ln -sf \"$BIN\" /usr/local/bin/opensast${RESET}"
+if [ "$FROM_SOURCE" -ne 0 ]; then
+  say "\n  Add to your PATH:  ${DIM}sudo ln -sf \"$BIN\" /usr/local/bin/opensast${RESET}"
+fi

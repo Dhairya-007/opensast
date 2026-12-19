@@ -56,8 +56,40 @@ one result set, one quality gate.
 
 ## Install
 
-Needs [Docker](https://docs.docker.com/get-docker/) (running) and, to build from
-source, Rust 1.89+.
+The only requirement is [Docker](https://docs.docker.com/get-docker/), running.
+Every analyzer runs in a container OpenSAST pulls itself, so there is no
+Semgrep, Trivy, Gitleaks or Java to install.
+
+**Script** — downloads the release binary for your platform and checks its
+SHA-256:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Dhairya-007/opensast/main/install.sh | sh
+```
+
+It never runs a package manager as root on your behalf: it prints the command
+and asks.
+
+**Docker** — nothing to install but Docker itself:
+
+```bash
+docker run --rm -p 127.0.0.1:7878:7878 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  --group-add "$(stat -c '%g' /var/run/docker.sock)" \
+  -v "$PWD":/scan:ro \
+  -v opensast-state:/state \
+  ghcr.io/dhairya-007/opensast
+```
+
+Published for `linux/amd64` and `linux/arm64`. Mounting the Docker socket gives
+the container control of the host's daemon, which is root-equivalent — see
+[Security](#security) before using it on a machine where that matters.
+
+**Binary** — from the [releases page](https://github.com/Dhairya-007/opensast/releases/latest),
+for x86_64 and ARM Linux and both macOS architectures. Each tarball ships a
+`.sha256` beside it.
+
+**From source** — needs Rust 1.89+:
 
 ```bash
 git clone https://github.com/Dhairya-007/opensast
@@ -66,8 +98,13 @@ cargo build --release
 ./target/release/opensast doctor     # check everything it depends on
 ```
 
+`./install.sh --from-source` does the same and runs the first-time setup after.
+
 The binary embeds the dashboard and the Compose file, so it works from any
 directory — you do not need to stay in the checkout.
+
+Whichever route you take, `opensast doctor` reports what is present and what is
+missing.
 
 ## Quick start
 
