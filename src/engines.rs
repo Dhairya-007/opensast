@@ -45,6 +45,7 @@ pub fn engine(id: EngineId) -> Box<dyn Engine> {
         EngineId::Gitleaks => Box::new(Gitleaks),
         EngineId::Trivy => Box::new(Trivy),
         EngineId::Osv => Box::new(Osv),
+        EngineId::Checkov => Box::new(Checkov),
         // SonarQube is not a container we run over /src the same way; it has its
         // own scanner plus a server API to read back. See `sonar.rs`.
         EngineId::Sonar => Box::new(Semgrep),
@@ -603,6 +604,113 @@ fn fixed_version(vuln: &Value, pkg: &str) -> Option<String> {
     })
 }
 
+// ---------------------------------------------------------------- Checkov ---
+
+/// Infrastructure-as-code misconfiguration, across more frameworks than Trivy
+/// reads: Terraform, CloudFormation, Kubernetes, Helm, ARM, Bicep, Serverless,
+/// and GitHub Actions workflows, which are the supply chain nobody scans.
+pub struct Checkov;
+
+impl Engine for Checkov {
+    fn id(&self) -> EngineId {
+        EngineId::Checkov
+    }
+
+    fn purpose(&self) -> &'static str {
+        "Infrastructure-as-code and CI workflow misconfiguration, across every framework it parses."
+    }
+
+    fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
+        Plan {
+            image: cfg.images.checkov.clone(),
+            args: vec![
+                "-d".into(),
+                "/src".into(),
+                "-o".into(),
+                "json".into(),
+                "--output-file-path".into(),
+                "/out".into(),
+                // Passed checks would bury the failures and bloat the report.
+                "--compact".into(),
+                "--quiet".into(),
+                // Exit 0 even with findings; a finding is not a crash.
+                "--soft-fail".into(),
+            ],
+            // Parsers and policies are baked into the image.
+            network: None,
+            env: vec![],
+            report_file: Some("results_json.json".into()),
+            ok_codes: vec![0],
+        }
+    }
+
+    /// Nothing to say about a repository with no infrastructure in it, and the
+    /// image is large enough that pulling it for nothing is rude.
+    fn applies(&self, survey: &Survey) -> bool {
+        [
+            "terraform",
+            "opentofu",
+            "yaml",
+            "json",
+            "bicep",
+            "dockerfile",
+        ]
+        .iter()
+        .any(|l| survey.languages.contains_key(*l))
+    }
+
+    fn parse(&self, raw: &str) -> Result<Vec<Finding>> {
+        let v: Value = serde_json::from_str(raw)?;
+        // One framework gives an object, several give an array of them.
+        let reports: Vec<&Value> = match v.as_array() {
+            Some(list) => list.iter().collect(),
+            None => vec![&v],
+        };
+
+        let mut out = vec![];
+        for report in reports {
+            let framework = report["check_type"].as_str().unwrap_or("iac");
+            for check in report["results"]["failed_checks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let id = check["check_id"].as_str().unwrap_or("checkov");
+                let file = rel(check["repo_file_path"]
+                    .as_str()
+                    .or_else(|| check["file_path"].as_str())
+                    .unwrap_or_default());
+                let line = check["file_line_range"][0].as_u64().unwrap_or(0) as u32;
+
+                let mut f = base(EngineId::Checkov, severity_of_check(check), file, line);
+                f.rule_id = id.to_string();
+                f.title = check["check_name"]
+                    .as_str()
+                    .unwrap_or("Infrastructure misconfiguration")
+                    .to_string();
+                f.description = match check["resource"].as_str() {
+                    Some(res) if !res.is_empty() => format!("{framework}: {res} fails {id}."),
+                    _ => format!("{framework} resource fails {id}."),
+                };
+                f.end_line = check["file_line_range"][1].as_u64().map(|x| x as u32);
+                f.reference = check["guideline"].as_str().map(String::from);
+                f.category = Category::Misconfig;
+                out.push(finish(f));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Open-source Checkov leaves `severity` null — it is a paid-tier field — so an
+/// unlabelled misconfiguration is reported as medium rather than dropped.
+fn severity_of_check(check: &Value) -> Severity {
+    match check["severity"].as_str() {
+        Some(label) if !label.is_empty() => Severity::parse(label),
+        _ => Severity::Medium,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -639,6 +747,41 @@ mod tests {
         assert_eq!(f[0].file, "config/settings.py");
         assert_eq!(f[0].cwe, vec!["CWE-798"]);
         assert!(f[0].remediation.as_ref().unwrap().contains("Revoke"));
+    }
+
+    #[test]
+    fn parses_checkov_report_from_one_framework_or_many() {
+        let one = r#"{"check_type":"terraform","results":{"failed_checks":[
+          {"check_id":"CKV_AWS_18","check_name":"Ensure the S3 bucket has access logging enabled",
+           "file_path":"/main.tf","repo_file_path":"/main.tf","file_line_range":[1,9],
+           "resource":"aws_s3_bucket.logs","severity":null,
+           "guideline":"https://example.test/s3-18"}]}}"#;
+
+        let f = Checkov.parse(one).unwrap();
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].file, "main.tf");
+        assert_eq!(f[0].line, 1);
+        assert_eq!(f[0].end_line, Some(9));
+        assert_eq!(f[0].category, Category::Misconfig);
+        // Open-source Checkov sends no severity; medium beats discarding it.
+        assert_eq!(f[0].severity, Severity::Medium);
+        assert!(f[0].description.contains("aws_s3_bucket.logs"));
+
+        // Several frameworks in one run come back as an array of reports.
+        let many = format!("[{one},{one}]");
+        assert_eq!(Checkov.parse(&many).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn checkov_only_runs_where_there_is_infrastructure() {
+        let mut survey = Survey::default();
+        assert!(!Checkov.applies(&survey));
+
+        survey.languages.insert("python".into(), 3);
+        assert!(!Checkov.applies(&survey));
+
+        survey.languages.insert("terraform".into(), 1);
+        assert!(Checkov.applies(&survey));
     }
 
     #[test]

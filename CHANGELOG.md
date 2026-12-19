@@ -8,6 +8,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- **Checkov** as a sixth engine: infrastructure-as-code and CI workflow misconfiguration across Terraform, CloudFormation, Kubernetes, Helm, ARM, Bicep, Serverless and GitHub Actions. It runs only where the repository actually contains infrastructure.
+- The survey now recognises files identified by name rather than extension — `Dockerfile`, `Containerfile`, `Jenkinsfile`, `Gemfile` and the like.
+
 - **OSV-Scanner** as a fifth engine: lockfile vulnerabilities resolved against the OSV database, which the ecosystems publish to directly. It overlaps Trivy deliberately — Trivy matches installed packages against vendor advisories, OSV resolves lockfiles against upstream records — and findings the two agree on collapse into one row.
 
 - `install.sh` downloads the release binary for the platform and verifies its SHA-256, so installing needs nothing but Docker. `--from-source` keeps the cargo build, and is the fallback where no binary is published.
