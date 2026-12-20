@@ -1112,6 +1112,28 @@ mod tests {
         assert_eq!(name_the_project("not json", "x"), "not json");
     }
 
+    /// The scanner reaches the server by the name in `sonar_internal_url`, which
+    /// resolves only because the container carries it as a network alias. These
+    /// are set in different files, and when they drifted apart the SonarQube
+    /// engine — the one this project is named for — analysed nothing on every
+    /// scan for three releases, at INFO level, with the gate still passing.
+    #[test]
+    fn the_scanner_can_resolve_the_server_it_is_pointed_at() {
+        let cfg = config::Config::default();
+        let host = cfg
+            .sonar_internal_url
+            .strip_prefix("http://")
+            .and_then(|r| r.split(':').next())
+            .expect("sonar_internal_url is http://host:port");
+        assert_eq!(
+            host,
+            docker::SONAR_ALIAS,
+            "sonar_internal_url points at {host:?} but the container is only \
+             reachable as {:?} — the scanner will fail to resolve it",
+            docker::SONAR_ALIAS
+        );
+    }
+
     #[test]
     fn stack_names_match_what_compose_used_to_create() {
         // Pinned, like every other analyzer image: a moving tag can change the

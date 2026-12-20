@@ -166,6 +166,10 @@ async fn docker_with_env(args: &[String], env: &[(String, String)]) -> Result<Ou
 
 pub const NETWORK: &str = "opensast_default";
 pub const SONAR_CONTAINER: &str = "opensast-sonarqube";
+/// The name `sonar_internal_url` resolves to on `NETWORK`. The container name
+/// is not it: Compose published the service as `sonarqube`, and the scanner
+/// still looks for that.
+pub const SONAR_ALIAS: &str = "sonarqube";
 pub const DB_CONTAINER: &str = "opensast-db";
 /// Pinned like every other analyzer image. `sonarqube:community` is a moving
 /// tag, so leaving it floating meant the one component holding all the scan
@@ -289,6 +293,11 @@ pub async fn stack_up() -> Result<()> {
 
     let mut sonar = argv(&["run", "-d", "--name", SONAR_CONTAINER]);
     sonar.extend(argv(&["--network", NETWORK]));
+    // Same reason as the db alias above: Compose published this service as
+    // `sonarqube`, and `sonar_internal_url` still says so. Without the alias
+    // the scanner container cannot resolve the server at all, and the one
+    // engine this project is named for silently analyses nothing.
+    sonar.extend(argv(&["--network-alias", SONAR_ALIAS]));
     sonar.extend(argv(&[
         "-e",
         "SONAR_JDBC_URL=jdbc:postgresql://db:5432/sonar",
