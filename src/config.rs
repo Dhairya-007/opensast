@@ -38,6 +38,11 @@ pub struct Config {
     /// Pinned so a scan is reproducible; bump deliberately.
     #[serde(default = "default_images")]
     pub images: Images,
+    /// Directory names whose contents are generated or version-control
+    /// internals. Findings inside them are dropped, not accepted: see
+    /// `suppress::DEFAULT_EXCLUDED_DIRS`.
+    #[serde(default = "default_exclude_paths")]
+    pub exclude_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +95,13 @@ fn default_engines() -> Vec<String> {
     ]
 }
 
+fn default_exclude_paths() -> Vec<String> {
+    crate::suppress::DEFAULT_EXCLUDED_DIRS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 fn default_semgrep_rules() -> Vec<String> {
     // Registry packs that need no account. `p/default` is deliberately excluded:
     // it is noisy and mostly non-security.
@@ -113,6 +125,7 @@ impl Default for Config {
             gate: Gate::default(),
             semgrep_rules: default_semgrep_rules(),
             images: default_images(),
+            exclude_paths: default_exclude_paths(),
         }
     }
 }

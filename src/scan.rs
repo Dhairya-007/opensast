@@ -174,6 +174,21 @@ pub async fn run(
         .await;
     }
 
+    // Generated output and VCS internals are dropped before suppression, not
+    // marked accepted: an accepted finding is one someone decided to live with,
+    // and a byte offset into a `.rlib` is not a decision anyone made. Scanning
+    // this repository with itself reported its own `target/` artifacts and
+    // `.git/objects/<sha>` as leaked credentials.
+    let excluded = merged.len();
+    merged.retain(|f| !crate::suppress::is_excluded(&f.file, &cfg.exclude_paths));
+    if excluded != merged.len() {
+        log(&format!(
+            "ignored {} finding(s) in generated or version-control directories",
+            excluded - merged.len()
+        ))
+        .await;
+    }
+
     // Suppressions are read from the repository being scanned, so the list
     // travels with the code and is reviewed like any other change.
     let suppressions = Suppressions::load(&source);
