@@ -690,7 +690,11 @@ async fn real_main() -> Result<()> {
                 cfg.sonar_url,
                 cfg.sonar_password.as_deref().unwrap_or("unchanged")
             );
-            println!("  Dashboard  run `opensast serve`, then open http://127.0.0.1:7878");
+            // The URL used to sit on this line beside the command, and reads
+            // as something already running. It is not: `serve` is a foreground
+            // process, and opening the address before starting it gives a
+            // connection failure that looks like a broken install.
+            println!("  Dashboard  opensast serve   \x1b[2m(serves http://127.0.0.1:7878 while it runs)\x1b[0m");
             println!("  Scan       opensast scan /path/to/repo");
         }
 
