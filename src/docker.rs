@@ -78,6 +78,33 @@ pub async fn pull(image: &str) -> Result<()> {
     Ok(())
 }
 
+/// `pull`, but with Docker's own progress left attached to the terminal.
+///
+/// `pull` captures stdout and stderr, which silences the progress bars. On a
+/// fresh machine that meant one line naming the image and then nothing at all
+/// for the 2.4 GB of semgrep — no percentage, no byte count, no heartbeat.
+/// There is no way for someone watching to tell a download from a hang, and
+/// first-time setup fetches about 7 GB.
+///
+/// Only for the CLI, where this process owns the terminal. The HTTP API keeps
+/// using `pull`, because it has to return the output rather than print it.
+pub async fn pull_streaming(image: &str) -> Result<()> {
+    if image_present(image).await {
+        return Ok(());
+    }
+    let status = Command::new("docker")
+        .args(["pull", image])
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .await
+        .context("spawning `docker pull`")?;
+    if !status.success() {
+        bail!("could not pull {image}");
+    }
+    Ok(())
+}
+
 /// Runs a scanner over a source tree.
 ///
 /// The repo is mounted read-only so a rule with a bad autofix cannot touch the

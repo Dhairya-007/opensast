@@ -593,26 +593,59 @@ async fn real_main() -> Result<()> {
         }
 
         Command::Setup { timeout } => {
-            println!("1/3  checking Docker");
+            println!("1/4  checking Docker");
             docker::daemon_ready().await?;
             println!("     daemon reachable");
 
-            println!("\n2/3  downloading analyzer images (about 1.5 GB on a fresh machine)");
-            for (engine, image) in [
-                ("sonar", &cfg.images.sonar_scanner),
-                ("semgrep", &cfg.images.semgrep),
-                ("gitleaks", &cfg.images.gitleaks),
-                ("trivy", &cfg.images.trivy),
-            ] {
+            // Every engine that is on by default, not the four this list was
+            // written with. Checkov, OSV and Trufflehog were added in 0.2.0 and
+            // turned on by default in #23, and setup never learned about them —
+            // so their 1.36 GB arrived mid-scan, after setup had reported that
+            // downloading was finished.
+            let engine_images: Vec<(&str, &String)> = cfg
+                .engines
+                .iter()
+                .filter_map(|e| match e.as_str() {
+                    "sonar" => Some(("sonar", &cfg.images.sonar_scanner)),
+                    "semgrep" => Some(("semgrep", &cfg.images.semgrep)),
+                    "gitleaks" => Some(("gitleaks", &cfg.images.gitleaks)),
+                    "trivy" => Some(("trivy", &cfg.images.trivy)),
+                    "osv" => Some(("osv", &cfg.images.osv)),
+                    "checkov" => Some(("checkov", &cfg.images.checkov)),
+                    "trufflehog" => Some(("trufflehog", &cfg.images.trufflehog)),
+                    _ => None,
+                })
+                .collect();
+
+            println!(
+                "\n2/4  downloading {} analyzer image(s), about 4 GB on a fresh machine",
+                engine_images.len()
+            );
+            for (engine, image) in engine_images {
                 if docker::image_present(image).await {
                     println!("     have  {engine}");
                     continue;
                 }
                 println!("     pull  {engine}  {image}");
-                docker::pull(image).await?;
+                // Streamed, so a multi-GB download shows progress instead of
+                // looking like a hang.
+                docker::pull_streaming(image).await?;
             }
 
-            println!("\n3/3  starting SonarQube Community Edition");
+            // Announced, because `docker run` pulls these implicitly and they
+            // are the larger half of a first install: step 3 used to say
+            // "starting" and silently fetch 2.86 GB.
+            println!("\n3/4  downloading SonarQube and Postgres, about 2.9 GB");
+            for image in [docker::SONAR_IMAGE, docker::DB_IMAGE] {
+                if docker::image_present(image).await {
+                    println!("     have  {image}");
+                    continue;
+                }
+                println!("     pull  {image}");
+                docker::pull_streaming(image).await?;
+            }
+
+            println!("\n4/4  starting SonarQube Community Edition");
             std::fs::create_dir_all(&dir)?;
             docker::stack_up().await?;
             Sonar::new(&cfg)
@@ -1110,6 +1143,32 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&name_the_project(other, "x")).unwrap();
         assert_eq!(v["metadata"]["component"]["name"], "already-named");
         assert_eq!(name_the_project("not json", "x"), "not json");
+    }
+
+    /// `setup` maps each enabled engine to the image it needs. That list was
+    /// written when there were four engines; Checkov, OSV and Trufflehog were
+    /// added in 0.2.0 and defaulted on in #23 without it being updated, so
+    /// 1.36 GB of images arrived mid-scan after setup said downloading was
+    /// done. Anything added to `default_engines` has to appear there too.
+    #[test]
+    fn setup_knows_an_image_for_every_engine_that_is_on_by_default() {
+        let cfg = config::Config::default();
+        for e in &cfg.engines {
+            let image = match e.as_str() {
+                "sonar" => &cfg.images.sonar_scanner,
+                "semgrep" => &cfg.images.semgrep,
+                "gitleaks" => &cfg.images.gitleaks,
+                "trivy" => &cfg.images.trivy,
+                "osv" => &cfg.images.osv,
+                "checkov" => &cfg.images.checkov,
+                "trufflehog" => &cfg.images.trufflehog,
+                other => panic!(
+                    "engine {other:?} is on by default but `opensast setup` has no image for it, \
+                     so it will be pulled mid-scan instead of during setup"
+                ),
+            };
+            assert!(!image.is_empty(), "no image configured for engine {e:?}");
+        }
     }
 
     /// The scanner reaches the server by the name in `sonar_internal_url`, which
