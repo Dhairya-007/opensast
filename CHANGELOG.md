@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.2] — 2026-12-20
+
 ### Changed
 
 - The SonarQube image is pinned to `sonarqube:26.12.0.136340-community`. It was the one analyzer on a moving tag, so the component holding every scan's history could change under an installation without anything in the project changing — the supply-chain problem this repository pins GitHub Actions by SHA to avoid. The pin is the image installations are already running, so nothing upgrades underneath them.
