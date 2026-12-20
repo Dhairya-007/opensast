@@ -929,6 +929,95 @@ mod tests {
         let _ = routes();
     }
 
+    /// Every interactive control in the dashboard must be reachable from the
+    /// script, because nothing else in this repository can tell when one is not.
+    ///
+    /// `Add codebase` shipped in 0.1.0 as valid markup over a working
+    /// `/api/codebases` endpoint with no JavaScript between them. `cargo test`
+    /// passed, every analyzer passed, and the button did nothing for three
+    /// releases until somebody clicked it. The sibling control on the welcome
+    /// page *was* wired, which hid it: that page only appears while no scans
+    /// exist, so the working entry point vanishes exactly when you start using
+    /// the tool.
+    ///
+    /// Crude on purpose — a literal id search, no parsing. It cannot prove a
+    /// handler does the right thing, only that one plausibly exists.
+    #[test]
+    fn every_interactive_control_is_referenced_by_the_script() {
+        let html = WEB
+            .get_file("index.html")
+            .and_then(|f| f.contents_utf8())
+            .expect("index.html is embedded");
+        let js = WEB
+            .get_file("app.js")
+            .and_then(|f| f.contents_utf8())
+            .expect("app.js is embedded");
+
+        let code = strip_comments(js);
+        let mut unwired = vec![];
+        for (idx, _) in html
+            .match_indices("<button")
+            .chain(html.match_indices("<form"))
+        {
+            let tag = &html[idx..html[idx..].find('>').map_or(html.len(), |e| idx + e + 1)];
+            let Some(id) = attr(tag, "id") else { continue };
+            // A control can be driven by a delegated listener on its data
+            // attribute rather than by id, which is how the tabs and the theme
+            // picker work.
+            let by_data = attr(tag, "data-mode").is_some()
+                || attr(tag, "data-tab").is_some()
+                || attr(tag, "data-theme-set").is_some();
+            // Quoted forms only, and against the script with its comments
+            // stripped. The first version of this check accepted a bare
+            // `#btn-add`, and then passed because the comment explaining the
+            // bug mentioned the id — the guard was satisfied by prose.
+            let referenced = code.contains(&format!("'{id}'"))
+                || code.contains(&format!("\"{id}\""))
+                || code.contains(&format!("`{id}`"));
+            if !referenced && !by_data {
+                unwired.push(id);
+            }
+        }
+        assert!(
+            unwired.is_empty(),
+            "these controls exist in index.html with no handler in app.js: {unwired:?}"
+        );
+    }
+
+    /// Drops `//` and block comments so prose about an id cannot stand in for
+    /// a handler. Good enough for this check: it does not try to understand
+    /// strings containing comment markers.
+    fn strip_comments(js: &str) -> String {
+        let mut out = String::with_capacity(js.len());
+        let b = js.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            } else if b[i] == b'/' && i + 1 < b.len() && b[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(b.len());
+            } else {
+                out.push(b[i] as char);
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Minimal attribute read: enough for the wiring check, not a parser.
+    fn attr(tag: &str, name: &str) -> Option<String> {
+        let pat = format!("{name}=\"");
+        let start = tag.find(&pat)? + pat.len();
+        let end = tag[start..].find('"')? + start;
+        Some(tag[start..end].to_string())
+    }
+
     #[test]
     fn dashboard_assets_are_embedded() {
         assert!(

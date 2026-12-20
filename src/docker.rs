@@ -78,6 +78,33 @@ pub async fn pull(image: &str) -> Result<()> {
     Ok(())
 }
 
+/// `pull`, but with Docker's own progress left attached to the terminal.
+///
+/// `pull` captures stdout and stderr, which silences the progress bars. On a
+/// fresh machine that meant one line naming the image and then nothing at all
+/// for the 2.4 GB of semgrep — no percentage, no byte count, no heartbeat.
+/// There is no way for someone watching to tell a download from a hang, and
+/// first-time setup fetches about 7 GB.
+///
+/// Only for the CLI, where this process owns the terminal. The HTTP API keeps
+/// using `pull`, because it has to return the output rather than print it.
+pub async fn pull_streaming(image: &str) -> Result<()> {
+    if image_present(image).await {
+        return Ok(());
+    }
+    let status = Command::new("docker")
+        .args(["pull", image])
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .await
+        .context("spawning `docker pull`")?;
+    if !status.success() {
+        bail!("could not pull {image}");
+    }
+    Ok(())
+}
+
 /// Runs a scanner over a source tree.
 ///
 /// The repo is mounted read-only so a rule with a bad autofix cannot touch the
@@ -166,6 +193,10 @@ async fn docker_with_env(args: &[String], env: &[(String, String)]) -> Result<Ou
 
 pub const NETWORK: &str = "opensast_default";
 pub const SONAR_CONTAINER: &str = "opensast-sonarqube";
+/// The name `sonar_internal_url` resolves to on `NETWORK`. The container name
+/// is not it: Compose published the service as `sonarqube`, and the scanner
+/// still looks for that.
+pub const SONAR_ALIAS: &str = "sonarqube";
 pub const DB_CONTAINER: &str = "opensast-db";
 /// Pinned like every other analyzer image. `sonarqube:community` is a moving
 /// tag, so leaving it floating meant the one component holding all the scan
@@ -174,6 +205,12 @@ pub const DB_CONTAINER: &str = "opensast-db";
 /// by SHA to avoid.
 pub const SONAR_IMAGE: &str = "sonarqube:26.12.0.136340-community";
 pub const DB_IMAGE: &str = "postgres:16-alpine";
+
+/// The database's volume. Named separately because whether it already exists
+/// decides which password the database has: Postgres only reads
+/// `POSTGRES_PASSWORD` when it initialises an empty data directory, so an
+/// existing volume keeps whatever it was built with.
+pub const PG_VOLUME: &str = "opensast_pg_data";
 
 /// Volumes, in the order it is safe to delete them.
 pub const VOLUMES: [&str; 4] = [
@@ -211,6 +248,15 @@ async fn ensure_network() -> Result<()> {
     Ok(())
 }
 
+/// Whether a volume is already present. Used to tell a fresh install from an
+/// upgrade, since only a fresh one can be given a generated database password.
+pub async fn volume_exists(name: &str) -> bool {
+    docker(&argv(&["volume", "inspect", name]))
+        .await
+        .map(|o| o.ok())
+        .unwrap_or(false)
+}
+
 async fn ensure_volumes() -> Result<()> {
     for name in VOLUMES {
         // `docker volume create` on an existing volume is a no-op.
@@ -223,7 +269,7 @@ async fn ensure_volumes() -> Result<()> {
 }
 
 /// Starts a container, or leaves it alone when it is already up.
-async fn ensure_container(name: &str, create: &[String]) -> Result<()> {
+async fn ensure_container(name: &str, create: &[String], env: &[(String, String)]) -> Result<()> {
     match container_state(name).await.as_deref() {
         Some("running") => return Ok(()),
         Some(_) => {
@@ -236,7 +282,7 @@ async fn ensure_container(name: &str, create: &[String]) -> Result<()> {
         }
         None => {}
     }
-    let out = docker(create).await?;
+    let out = docker_with_env(create, env).await?;
     if !out.ok() {
         bail!("starting {name}: {}", out.stderr.trim());
     }
@@ -265,9 +311,27 @@ async fn wait_healthy(name: &str, timeout: std::time::Duration) -> Result<()> {
 }
 
 /// Brings up the database and SonarQube. Safe to call when they are already up.
-pub async fn stack_up() -> Result<()> {
+/// `db_password` is the database's own password. It used to be the literal
+/// `sonar`, compiled in and identical on every installation — a committed
+/// credential, which this project's own Trufflehog run reports against
+/// `src/docker.rs` and `docker-compose.yml`. It is now generated per install
+/// and kept in config.json beside the admin password, which was already
+/// generated. Existing installations keep `sonar`: Postgres only reads
+/// `POSTGRES_PASSWORD` when it initialises an empty data directory, so changing
+/// it against an existing volume would lock the instance out of its own
+/// history rather than rotate anything.
+///
+/// Passed by name, not value. The release protocol's own rule: a credential in
+/// argv is readable by every account on the host through `ps` and
+/// `/proc/<pid>/cmdline`.
+pub async fn stack_up(db_password: &str) -> Result<()> {
     ensure_network().await?;
     ensure_volumes().await?;
+
+    let secret_env = vec![
+        ("POSTGRES_PASSWORD".to_string(), db_password.to_string()),
+        ("SONAR_JDBC_PASSWORD".to_string(), db_password.to_string()),
+    ];
 
     let mut db = argv(&["run", "-d", "--name", DB_CONTAINER]);
     db.extend(argv(&["--network", NETWORK]));
@@ -275,7 +339,8 @@ pub async fn stack_up() -> Result<()> {
     // still says `db`, so the alias has to stay.
     db.extend(argv(&["--network-alias", "db"]));
     db.extend(argv(&["-e", "POSTGRES_USER=sonar"]));
-    db.extend(argv(&["-e", "POSTGRES_PASSWORD=sonar"]));
+    // Name only: docker takes the value from its own environment.
+    db.extend(argv(&["-e", "POSTGRES_PASSWORD"]));
     db.extend(argv(&["-e", "POSTGRES_DB=sonar"]));
     db.extend(argv(&["-v", "opensast_pg_data:/var/lib/postgresql/data"]));
     db.extend(argv(&["--health-cmd", "pg_isready -U sonar"]));
@@ -284,17 +349,22 @@ pub async fn stack_up() -> Result<()> {
     db.extend(argv(&["--health-retries", "10"]));
     db.extend(argv(&["--restart", "unless-stopped"]));
     db.push(DB_IMAGE.to_string());
-    ensure_container(DB_CONTAINER, &db).await?;
+    ensure_container(DB_CONTAINER, &db, &secret_env).await?;
     wait_healthy(DB_CONTAINER, std::time::Duration::from_secs(120)).await?;
 
     let mut sonar = argv(&["run", "-d", "--name", SONAR_CONTAINER]);
     sonar.extend(argv(&["--network", NETWORK]));
+    // Same reason as the db alias above: Compose published this service as
+    // `sonarqube`, and `sonar_internal_url` still says so. Without the alias
+    // the scanner container cannot resolve the server at all, and the one
+    // engine this project is named for silently analyses nothing.
+    sonar.extend(argv(&["--network-alias", SONAR_ALIAS]));
     sonar.extend(argv(&[
         "-e",
         "SONAR_JDBC_URL=jdbc:postgresql://db:5432/sonar",
     ]));
     sonar.extend(argv(&["-e", "SONAR_JDBC_USERNAME=sonar"]));
-    sonar.extend(argv(&["-e", "SONAR_JDBC_PASSWORD=sonar"]));
+    sonar.extend(argv(&["-e", "SONAR_JDBC_PASSWORD"]));
     // Elasticsearch refuses to start as root in some environments; this is the
     // documented switch for running SonarQube in a container without tuning the
     // host kernel.
@@ -310,7 +380,7 @@ pub async fn stack_up() -> Result<()> {
     sonar.extend(argv(&["--ulimit", "nofile=65536:65536"]));
     sonar.extend(argv(&["--restart", "unless-stopped"]));
     sonar.push(SONAR_IMAGE.to_string());
-    ensure_container(SONAR_CONTAINER, &sonar).await?;
+    ensure_container(SONAR_CONTAINER, &sonar, &secret_env).await?;
 
     Ok(())
 }

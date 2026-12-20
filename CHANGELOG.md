@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **SonarQube analysis never ran.** The scanner resolves the server by the host in `sonar_internal_url`, which is `sonarqube`. Compose published the service under that name; replacing Compose with `docker run` kept the alias for the database and not for SonarQube, so every scan since 0.2.0 failed with `sonarqube: Name or service not known`. The engine this project is named for analysed nothing in 0.2.0, 0.2.1 and 0.2.2 — at INFO level, with the other engines carrying on and the gate still passing. A test now asserts the two names agree.
+- **State no longer follows the working directory.** `setup` run from one directory left `doctor` in another reporting "no analysis token" minutes later, and following that advice failed with "cannot authenticate to SonarQube as admin", because the admin password had been rotated into a `config.json` the second run could not see. The default is now `~/.opensast`; a `.opensast` already in the working directory still wins, so existing installations keep their state. The error also names the directory it read, instead of blaming the reader for setting a password by hand.
+- **Build output and repository internals are no longer reported as findings.** Scanning this repository with itself produced 55 Trufflehog findings, most of them inside its own `target/` artifacts and `.git/objects`. Fifty-three of the fifty-seven that failed the gate came from there. Those directories are now dropped before suppression — dropped rather than accepted, because a byte offset into a `.rlib` is not a decision anyone made. Conservative by design: `dist/`, `build/` and `vendor/` are not excluded, since each is hand-written source somewhere. Override with `exclude_paths`.
+- **"Add codebase" did nothing.** The form and `POST /api/codebases` both shipped in 0.1.0 and nothing ever joined them: no handler on the rail button, none on the source-type toggle, no submit handler. The button on the welcome page *was* wired, which hid it — that page only appears while no scans exist, so the working entry point disappears as soon as the tool is used. Pressing Enter in the sign-in dialog also closed it instead of signing in. A test now fails when a control has no handler.
+- `opensast setup` pulled four of the seven engines that are on by default, so Checkov, OSV and Trufflehog — about 1.36 GB — arrived mid-scan after setup reported downloading was finished. It also announced "about 1.5 GB" for a download measured at 7 GB, and fetched SonarQube and Postgres silently under a step that said "starting". Pulls now stream Docker's progress instead of showing nothing for minutes at a time.
+- `install.sh` printed a literal `\n` instead of line breaks, so a successful install ended with `\nDone.`. The PATH remedy was shown only for `--from-source`, never for the default install that lands in `~/.local/bin` — which is not on PATH on a stock macOS or Debian account. Piped through `curl | sh` it always skips first-time setup, because `confirm` cannot ask without a terminal; it now says so.
+- The findings database was created world-readable while `config.json` was correctly 0600. It holds the paths, snippets and locations of every finding from every repository scanned, which README.md already called sensitive.
+- The README's Docker install command could not work on macOS: `stat -c` is GNU syntax BSD `stat` rejects, and Docker Desktop has no `/var/run/docker.sock`. Both platforms are now covered.
+- A dead conditional in the dashboard (`p.path ? 'dim' : 'dim'`), six unhandled promise rejections that could silently freeze the dashboard on stale data, and an unlabelled filter input — all reported by SonarQube the first time it ran.
+- Suppressed findings were printed exactly like live ones, so a scan could list `critical` rows above a summary reading "0 critical". They are marked `[accepted]` now.
+
+### Changed
+
+- The Postgres password is generated per install instead of being the compiled-in literal `sonar`. Existing installations keep `sonar`: Postgres reads `POSTGRES_PASSWORD` only when initialising an empty data directory, so changing it against an existing volume would lock the instance out of its own history rather than rotate anything. Both passwords are passed to `docker run` by name, with the value in docker's environment, never in argv.
+- Release protocol step 3 scans with every engine. `--engines semgrep,trivy` is how the SonarQube bug above survived three releases: the prescribed command excluded the engine that was broken.
+
+
 ## [0.2.2] — 2026-12-20
 
 ### Changed

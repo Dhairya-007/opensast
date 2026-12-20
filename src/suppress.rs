@@ -172,3 +172,93 @@ mod tests {
         assert!(s.is_empty());
     }
 }
+
+/// Directories that hold machine-generated output or version-control internals.
+///
+/// A finding inside one of these is not actionable. Scanning OpenSAST with
+/// OpenSAST reported leaked credentials in `target/debug/build/.../*.rmeta` and
+/// `*.rcgu.o` — its own compiled artifacts — and in `.git/objects/<sha>`, a path
+/// no one can open or fix. Fifty-three of the fifty-seven findings that failed
+/// the gate came from here.
+///
+/// These are dropped rather than marked accepted: an accepted finding is a
+/// backlog item someone decided to live with, and a byte offset into a `.rlib`
+/// is not that. Override with `exclude_paths` in `config.json`.
+///
+/// Deliberately conservative. Only directories whose contents are generated or
+/// internal are listed; `dist/`, `build/` and `vendor/` are not, because any of
+/// them can be hand-written source depending on the project.
+pub const DEFAULT_EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "__pycache__",
+    ".venv",
+    ".tox",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".terraform",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+];
+
+/// True when any path segment names an excluded directory.
+///
+/// Matched per segment, so `target/debug/x` is excluded while `src/target.rs`
+/// and `my-target/main.go` are not.
+pub fn is_excluded(path: &str, excluded: &[String]) -> bool {
+    path.split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .any(|seg| excluded.iter().any(|e| e == seg))
+}
+
+#[cfg(test)]
+mod exclude_tests {
+    use super::*;
+
+    fn defaults() -> Vec<String> {
+        DEFAULT_EXCLUDED_DIRS
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn excludes_the_paths_that_failed_the_gate_on_our_own_source() {
+        let d = defaults();
+        for p in [
+            "target/debug/build/hyper-util/out/libhyper_util.rmeta",
+            "target/release/opensast",
+            ".git/objects/1b/43da502a7478262ba1aef21080ce9c43b521fa",
+            ".git/logs/HEAD",
+            "web/node_modules/pkg/index.js",
+        ] {
+            assert!(is_excluded(p, &d), "should have been excluded: {p}");
+        }
+    }
+
+    #[test]
+    fn keeps_source_that_merely_looks_like_build_output() {
+        let d = defaults();
+        for p in [
+            "src/target.rs",
+            "my-target/main.go",
+            "src/git/mod.rs",
+            "app/targets.json",
+            "src/docker.rs",
+            "web/app.js",
+        ] {
+            assert!(!is_excluded(p, &d), "should have been kept: {p}");
+        }
+    }
+
+    #[test]
+    fn an_empty_list_excludes_nothing() {
+        assert!(!is_excluded("target/debug/x", &[]));
+    }
+}

@@ -23,12 +23,35 @@ pub struct Store {
     conn: Arc<Mutex<Connection>>,
 }
 
+/// Best effort: a database that cannot be narrowed is still better than no
+/// database, so this never fails a scan. Unix only — Windows inherits the
+/// directory's ACL.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if path.exists() {
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) {}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Store> {
         std::fs::create_dir_all(dir)?;
-        let conn = Connection::open(dir.join("opensast.db")).context("opening database")?;
+        let path = dir.join("opensast.db");
+        let conn = Connection::open(&path).context("opening database")?;
         // WAL lets the dashboard read while a scan is writing.
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // The database holds file paths, code snippets and the location of every
+        // finding from every repository scanned. README.md calls it sensitive and
+        // config.json is deliberately 600, but SQLite created these 644 — readable
+        // by every account on the machine. WAL is enabled first so the -wal and
+        // -shm files exist by the time they are locked down.
+        restrict_to_owner(&path);
+        restrict_to_owner(&path.with_extension("db-wal"));
+        restrict_to_owner(&path.with_extension("db-shm"));
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA).context("applying schema")?;
         migrate(&conn).context("migrating the database")?;
@@ -636,6 +659,27 @@ mod tests {
             );
         });
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// README.md tells the reader to treat this file as sensitive: it holds the
+    /// paths, snippets and locations of every finding from every repository
+    /// scanned. config.json is chmod 600; SQLite left these 644.
+    #[cfg(unix)]
+    #[test]
+    fn the_database_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("opensast-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _store = Store::open(&dir).unwrap();
+        for name in ["opensast.db", "opensast.db-wal", "opensast.db-shm"] {
+            let p = dir.join(name);
+            if !p.exists() {
+                continue;
+            }
+            let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name} is mode {mode:o}, expected 600");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

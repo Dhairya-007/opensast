@@ -29,6 +29,10 @@ pub struct Config {
     /// Replaces the default `admin` password, which SonarQube forces you to change.
     #[serde(default)]
     pub sonar_password: Option<String>,
+    /// The Postgres password, generated per install. `None` on an installation
+    /// that predates it; see `resolve_db_password`.
+    #[serde(default)]
+    pub db_password: Option<String>,
     #[serde(default = "default_engines")]
     pub engines: Vec<String>,
     #[serde(default)]
@@ -38,6 +42,11 @@ pub struct Config {
     /// Pinned so a scan is reproducible; bump deliberately.
     #[serde(default = "default_images")]
     pub images: Images,
+    /// Directory names whose contents are generated or version-control
+    /// internals. Findings inside them are dropped, not accepted: see
+    /// `suppress::DEFAULT_EXCLUDED_DIRS`.
+    #[serde(default = "default_exclude_paths")]
+    pub exclude_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,6 +99,13 @@ fn default_engines() -> Vec<String> {
     ]
 }
 
+fn default_exclude_paths() -> Vec<String> {
+    crate::suppress::DEFAULT_EXCLUDED_DIRS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
 fn default_semgrep_rules() -> Vec<String> {
     // Registry packs that need no account. `p/default` is deliberately excluded:
     // it is noisy and mostly non-security.
@@ -109,10 +125,12 @@ impl Default for Config {
             sonar_types: default_sonar_types(),
             sonar_token: None,
             sonar_password: None,
+            db_password: None,
             engines: default_engines(),
             gate: Gate::default(),
             semgrep_rules: default_semgrep_rules(),
             images: default_images(),
+            exclude_paths: default_exclude_paths(),
         }
     }
 }
@@ -154,7 +172,21 @@ impl Config {
     }
 }
 
-/// `$OPENSAST_HOME`, else `.opensast` next to the working directory.
+/// Where the token, the generated admin password and the findings database
+/// live: `--home`, else `$OPENSAST_HOME`, else a `.opensast` already sitting in
+/// the working directory, else `~/.opensast`.
+///
+/// It used to be `.opensast` relative to the working directory, full stop. That
+/// made the state follow you around: `setup` run from `~` wrote `~/.opensast`,
+/// and the first `opensast doctor` in a project reported "no analysis token —
+/// run `opensast setup`" even though setup had just succeeded. Following that
+/// advice then failed with "cannot authenticate to SonarQube as admin", because
+/// the admin password had already been rotated into a `config.json` the new run
+/// could not see. The tool sent people into a dead end from a clean install, and
+/// the README promised directory independence it did not have.
+///
+/// A `.opensast` that already exists in the working directory still wins, so
+/// installations that relied on the old behaviour keep their state.
 pub fn state_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Some(p) = explicit {
         return p;
@@ -162,5 +194,70 @@ pub fn state_dir(explicit: Option<PathBuf>) -> PathBuf {
     if let Ok(p) = std::env::var("OPENSAST_HOME") {
         return PathBuf::from(p);
     }
-    PathBuf::from(".opensast")
+    let local = PathBuf::from(".opensast");
+    if local.is_dir() {
+        return local;
+    }
+    match std::env::var_os("HOME") {
+        Some(h) if !h.is_empty() => PathBuf::from(h).join(".opensast"),
+        // No HOME to fall back to: keep the old behaviour rather than guess.
+        _ => local,
+    }
+}
+
+#[cfg(test)]
+mod state_dir_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    // `$OPENSAST_HOME` and the working directory are process-wide, so these
+    // cannot run alongside one another.
+    static GUARD: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn an_explicit_home_wins_over_everything() {
+        let _g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            state_dir(Some(PathBuf::from("/tmp/explicit"))),
+            PathBuf::from("/tmp/explicit")
+        );
+    }
+
+    #[test]
+    fn without_a_local_dir_it_is_under_home_not_the_working_directory() {
+        let _g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("opensast-sd-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&tmp).unwrap();
+        unsafe { std::env::remove_var("OPENSAST_HOME") };
+
+        let got = state_dir(None);
+
+        std::env::set_current_dir(prev).unwrap();
+        std::fs::remove_dir_all(&tmp).ok();
+
+        // The bug was this returning a bare `.opensast`: `setup` in one
+        // directory left `doctor` in another reporting no token at all.
+        assert_ne!(got, PathBuf::from(".opensast"));
+        assert!(got.ends_with(".opensast"), "got {got:?}");
+        assert!(got.is_absolute(), "should be absolute, got {got:?}");
+    }
+
+    #[test]
+    fn a_local_state_dir_that_already_exists_still_wins() {
+        let _g = GUARD.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("opensast-sd-loc-{}", std::process::id()));
+        std::fs::create_dir_all(tmp.join(".opensast")).unwrap();
+        let prev = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&tmp).unwrap();
+        unsafe { std::env::remove_var("OPENSAST_HOME") };
+
+        let got = state_dir(None);
+
+        std::env::set_current_dir(prev).unwrap();
+        std::fs::remove_dir_all(&tmp).ok();
+
+        assert_eq!(got, PathBuf::from(".opensast"));
+    }
 }

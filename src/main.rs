@@ -254,6 +254,33 @@ enum HookAction {
     },
 }
 
+/// The database password for this installation, generated once and kept in
+/// config.json.
+///
+/// It was the literal `sonar`, compiled in and the same everywhere. Postgres
+/// only reads `POSTGRES_PASSWORD` when it initialises an empty data directory,
+/// so an installation whose volume already exists is still using `sonar` and
+/// cannot be changed by setting a different value — doing so would lock it out
+/// of its own scan history. Those keep the old password, recorded explicitly so
+/// it is visible rather than implied. Only a fresh volume gets a generated one.
+async fn resolve_db_password(cfg: &mut config::Config, dir: &std::path::Path) -> Result<String> {
+    if let Some(p) = &cfg.db_password {
+        return Ok(p.clone());
+    }
+    let legacy = docker::volume_exists(docker::PG_VOLUME).await;
+    let password = if legacy {
+        "sonar".to_string()
+    } else {
+        format!("Os-{}", &uuid::Uuid::new_v4().simple().to_string()[..20])
+    };
+    cfg.db_password = Some(password.clone());
+    // Persist before the database is created with it: a generated password that
+    // is not written down makes the volume unusable.
+    cfg.save(dir)
+        .context("saving the generated database password")?;
+    Ok(password)
+}
+
 #[tokio::main]
 async fn main() {
     // Logs go to stderr, never stdout: `scan --json` and `report` write
@@ -285,7 +312,7 @@ async fn real_main() -> Result<()> {
             std::fs::create_dir_all(&dir)?;
 
             println!("starting SonarQube Community Edition…");
-            docker::stack_up().await?;
+            docker::stack_up(&resolve_db_password(&mut cfg, &dir).await?).await?;
 
             let sonar_wait = Sonar::new(&cfg);
             sonar_wait
@@ -593,28 +620,61 @@ async fn real_main() -> Result<()> {
         }
 
         Command::Setup { timeout } => {
-            println!("1/3  checking Docker");
+            println!("1/4  checking Docker");
             docker::daemon_ready().await?;
             println!("     daemon reachable");
 
-            println!("\n2/3  downloading analyzer images (about 1.5 GB on a fresh machine)");
-            for (engine, image) in [
-                ("sonar", &cfg.images.sonar_scanner),
-                ("semgrep", &cfg.images.semgrep),
-                ("gitleaks", &cfg.images.gitleaks),
-                ("trivy", &cfg.images.trivy),
-            ] {
+            // Every engine that is on by default, not the four this list was
+            // written with. Checkov, OSV and Trufflehog were added in 0.2.0 and
+            // turned on by default in #23, and setup never learned about them —
+            // so their 1.36 GB arrived mid-scan, after setup had reported that
+            // downloading was finished.
+            let engine_images: Vec<(&str, &String)> = cfg
+                .engines
+                .iter()
+                .filter_map(|e| match e.as_str() {
+                    "sonar" => Some(("sonar", &cfg.images.sonar_scanner)),
+                    "semgrep" => Some(("semgrep", &cfg.images.semgrep)),
+                    "gitleaks" => Some(("gitleaks", &cfg.images.gitleaks)),
+                    "trivy" => Some(("trivy", &cfg.images.trivy)),
+                    "osv" => Some(("osv", &cfg.images.osv)),
+                    "checkov" => Some(("checkov", &cfg.images.checkov)),
+                    "trufflehog" => Some(("trufflehog", &cfg.images.trufflehog)),
+                    _ => None,
+                })
+                .collect();
+
+            println!(
+                "\n2/4  downloading {} analyzer image(s), about 4 GB on a fresh machine",
+                engine_images.len()
+            );
+            for (engine, image) in engine_images {
                 if docker::image_present(image).await {
                     println!("     have  {engine}");
                     continue;
                 }
                 println!("     pull  {engine}  {image}");
-                docker::pull(image).await?;
+                // Streamed, so a multi-GB download shows progress instead of
+                // looking like a hang.
+                docker::pull_streaming(image).await?;
             }
 
-            println!("\n3/3  starting SonarQube Community Edition");
+            // Announced, because `docker run` pulls these implicitly and they
+            // are the larger half of a first install: step 3 used to say
+            // "starting" and silently fetch 2.86 GB.
+            println!("\n3/4  downloading SonarQube and Postgres, about 2.9 GB");
+            for image in [docker::SONAR_IMAGE, docker::DB_IMAGE] {
+                if docker::image_present(image).await {
+                    println!("     have  {image}");
+                    continue;
+                }
+                println!("     pull  {image}");
+                docker::pull_streaming(image).await?;
+            }
+
+            println!("\n4/4  starting SonarQube Community Edition");
             std::fs::create_dir_all(&dir)?;
-            docker::stack_up().await?;
+            docker::stack_up(&resolve_db_password(&mut cfg, &dir).await?).await?;
             Sonar::new(&cfg)
                 .wait_until_up(Duration::from_secs(timeout), |m| println!("     {m}"))
                 .await?;
@@ -630,7 +690,11 @@ async fn real_main() -> Result<()> {
                 cfg.sonar_url,
                 cfg.sonar_password.as_deref().unwrap_or("unchanged")
             );
-            println!("  Dashboard  run `opensast serve`, then open http://127.0.0.1:7878");
+            // The URL used to sit on this line beside the command, and reads
+            // as something already running. It is not: `serve` is a foreground
+            // process, and opening the address before starting it gives a
+            // connection failure that looks like a broken install.
+            println!("  Dashboard  opensast serve   \x1b[2m(serves http://127.0.0.1:7878 while it runs)\x1b[0m");
             println!("  Scan       opensast scan /path/to/repo");
         }
 
@@ -944,6 +1008,12 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
         c.low,
         c.info
     );
+    let accepted_n = findings.iter().filter(|f| f.suppressed).count();
+    if accepted_n > 0 {
+        println!(
+            "\x1b[2m{accepted_n} accepted finding(s) are listed but not counted above.\x1b[0m"
+        );
+    }
     if let Some(msg) = &scan_row.message {
         println!("\x1b[33mnote:\x1b[0m {msg}");
     }
@@ -962,11 +1032,21 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
             } else {
                 f.file.clone()
             };
+            // Accepted findings stay in the list on purpose — the backlog
+            // should not vanish — but they were printed exactly like live ones,
+            // so the listing showed `critical` rows above a summary reading
+            // "0 critical". The counts were right; only the rows looked wrong.
+            let accepted = if f.suppressed {
+                " \x1b[2m[accepted]\x1b[0m"
+            } else {
+                ""
+            };
             println!(
-                "  \x1b[1m{:<8}\x1b[0m {:<9} {}\n           {} \x1b[2m({})\x1b[0m",
+                "  \x1b[1m{:<8}\x1b[0m {:<9} {}{}\n           {} \x1b[2m({})\x1b[0m",
                 f.severity.as_str(),
                 f.engine.as_str(),
                 truncate(&f.title, 90),
+                accepted,
                 loc,
                 f.rule_id
             );
@@ -1110,6 +1190,54 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&name_the_project(other, "x")).unwrap();
         assert_eq!(v["metadata"]["component"]["name"], "already-named");
         assert_eq!(name_the_project("not json", "x"), "not json");
+    }
+
+    /// `setup` maps each enabled engine to the image it needs. That list was
+    /// written when there were four engines; Checkov, OSV and Trufflehog were
+    /// added in 0.2.0 and defaulted on in #23 without it being updated, so
+    /// 1.36 GB of images arrived mid-scan after setup said downloading was
+    /// done. Anything added to `default_engines` has to appear there too.
+    #[test]
+    fn setup_knows_an_image_for_every_engine_that_is_on_by_default() {
+        let cfg = config::Config::default();
+        for e in &cfg.engines {
+            let image = match e.as_str() {
+                "sonar" => &cfg.images.sonar_scanner,
+                "semgrep" => &cfg.images.semgrep,
+                "gitleaks" => &cfg.images.gitleaks,
+                "trivy" => &cfg.images.trivy,
+                "osv" => &cfg.images.osv,
+                "checkov" => &cfg.images.checkov,
+                "trufflehog" => &cfg.images.trufflehog,
+                other => panic!(
+                    "engine {other:?} is on by default but `opensast setup` has no image for it, \
+                     so it will be pulled mid-scan instead of during setup"
+                ),
+            };
+            assert!(!image.is_empty(), "no image configured for engine {e:?}");
+        }
+    }
+
+    /// The scanner reaches the server by the name in `sonar_internal_url`, which
+    /// resolves only because the container carries it as a network alias. These
+    /// are set in different files, and when they drifted apart the SonarQube
+    /// engine — the one this project is named for — analysed nothing on every
+    /// scan for three releases, at INFO level, with the gate still passing.
+    #[test]
+    fn the_scanner_can_resolve_the_server_it_is_pointed_at() {
+        let cfg = config::Config::default();
+        let host = cfg
+            .sonar_internal_url
+            .strip_prefix("http://")
+            .and_then(|r| r.split(':').next())
+            .expect("sonar_internal_url is http://host:port");
+        assert_eq!(
+            host,
+            docker::SONAR_ALIAS,
+            "sonar_internal_url points at {host:?} but the container is only \
+             reachable as {:?} — the scanner will fail to resolve it",
+            docker::SONAR_ALIAS
+        );
     }
 
     #[test]

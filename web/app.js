@@ -47,6 +47,19 @@ const state = {
   selected: null,
 };
 
+/// Starts a promise from somewhere that cannot await it — an event handler, a
+/// timer, the boot sequence — and makes the failure visible.
+///
+/// Without it a rejection here is an unhandled promise rejection: the refresh
+/// silently stops, the dashboard keeps showing stale data, and nothing says
+/// why. SonarQube's S9383 flagged all six call sites, which is the first thing
+/// it reported on this codebase after three releases of not running.
+function fire(promise, what) {
+  Promise.resolve(promise).catch((e) => {
+    console.error(`${what} failed:`, e);
+  });
+}
+
 async function api(path, options) {
   const res = await fetch(path, options);
   let body = null;
@@ -147,7 +160,7 @@ $('btn-images').addEventListener('click', async () => {
     $('btn-images').title = e.message;
   } finally {
     b.disabled = false;
-    refreshImages();
+    fire(refreshImages(), 'refreshing images');
   }
 });
 
@@ -161,7 +174,7 @@ $('btn-auth').addEventListener('click', () => {
 });
 $('btn-auth-cancel').addEventListener('click', () => $('auth-dlg').close());
 
-$('btn-auth-go').addEventListener('click', async () => {
+async function signIn() {
   const err = $('auth-err');
   err.hidden = true;
   const btn = $('btn-auth-go');
@@ -183,6 +196,14 @@ $('btn-auth-go').addEventListener('click', async () => {
   } finally {
     btn.disabled = false;
   }
+}
+
+$('btn-auth-go').addEventListener('click', signIn);
+// `auth-form` is method="dialog", so Enter in the token field closed the dialog
+// instead of signing in — the field looked submittable and silently was not.
+$('auth-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  fire(signIn(), 'sign-in');
 });
 
 $('btn-signout').addEventListener('click', async () => {
@@ -498,7 +519,7 @@ function showPage(name) {
 }
 
 function go(hash) {
-  if (location.hash === hash) route();
+  if (location.hash === hash) fire(route(), 'routing');
   else location.hash = hash;
 }
 
@@ -506,7 +527,7 @@ async function route() {
   const h = location.hash.replace(/^#\/?/, '');
   const [what, arg] = h.split('/');
 
-  if (what === 'add') { showPage('add'); return; }
+  if (what === 'add') { showPage('add'); setAddMode($('add-form').dataset.mode || 'url'); return; }
   if (what === 'projects') { showPage('projects'); renderProjectsTable(); return; }
   if (what === 'scans') { showPage('scans'); renderScansTable(); return; }
   if (what === 'project' && arg) { await openProject(decodeURIComponent(arg)); return; }
@@ -625,7 +646,12 @@ function renderProjectsTable() {
     tr.cells[0].className = 'name';
     for (let i = 2; i <= 4; i++) tr.cells[i].className = 'num';
     if (s?.counts?.critical) tr.cells[4].className = 'num pill-crit';
-    tr.cells[5].className = p.path ? 'dim' : 'dim';
+    // Both branches of this were 'dim' — the condition decided nothing.
+    // Whether a path is set is already carried by the cell text ("not set")
+    // and by the title below, so the class is simply constant. Found by
+    // SonarQube's S3923, which is also the first thing that engine reported
+    // here after three releases of not running at all.
+    tr.cells[5].className = 'dim';
     tr.cells[5].title = p.path || 'SonarQube does not store source, so OpenSAST needs the folder before it can scan';
     tr.cells[6].className = 'dim';
     tr.addEventListener('click', () => go(`#/project/${encodeURIComponent(p.key)}`));
@@ -707,7 +733,7 @@ function setTab(name) {
   for (const n of ['findings', 'trends', 'sonar']) {
     $(`tab-${n}`).hidden = n !== name;
   }
-  if (name === 'trends') loadTrend();
+  if (name === 'trends') fire(loadTrend(), 'loading the trend');
   hideTip();
 }
 
@@ -833,7 +859,10 @@ async function refreshResult() {
 
   clearInterval(state.poll);
   if (running) {
-    state.poll = setInterval(() => { refreshResult(); refreshScans(); }, 2500);
+    state.poll = setInterval(() => {
+      fire(refreshResult(), 'refreshing the result');
+      fire(refreshScans(), 'refreshing scans');
+    }, 2500);
   }
 }
 
@@ -1380,10 +1409,90 @@ document.addEventListener('keydown', (e) => {
 });
 $('btn-welcome-add').addEventListener('click', () => go('#/add'));
 
-(async function boot() {
-  initTheme();
-  setTab('findings');
-  await Promise.all([refreshAuth(), refreshImages(), refreshScans()]);
-  await route();
-  setInterval(refreshImages, 30000);
-})();
+// ------------------------------------------------------------ add codebase --
+//
+// The markup for this form, and the `/api/codebases` endpoint behind it, both
+// shipped in 0.1.0. Nothing ever joined them: #btn-add had no handler, the
+// source-type toggle had none either, and the form had no submit listener, so
+// "Add and scan" did nothing from any route. #btn-welcome-add was wired, which
+// is why it went unnoticed — the welcome page is only shown while no scans
+// exist, so the working entry point disappears as soon as you have one, leaving
+// the dead one in the rail.
+
+$('btn-add').addEventListener('click', () => go('#/add'));
+$('btn-add-cancel').addEventListener('click', () => go('#/overview'));
+
+/// Which of the two source fields is in play. The buttons only looked selected.
+function setAddMode(mode) {
+  for (const b of document.querySelectorAll('#page-add .seg-btn')) {
+    b.classList.toggle('is-on', b.dataset.mode === mode);
+    b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+  }
+  $('fld-url').hidden = mode !== 'url';
+  $('fld-path').hidden = mode !== 'path';
+  $('add-form').dataset.mode = mode;
+  $('add-err').hidden = true;
+}
+
+for (const b of document.querySelectorAll('#page-add .seg-btn')) {
+  b.addEventListener('click', () => setAddMode(b.dataset.mode));
+}
+
+$('add-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const err = $('add-err');
+  const btn = $('btn-add-go');
+  err.hidden = true;
+
+  const mode = $('add-form').dataset.mode || 'url';
+  const url = $('in-url').value.trim();
+  const path = $('in-path').value.trim();
+  const project = $('in-project').value.trim();
+
+  if (mode === 'url' && !url) { err.textContent = 'Give a repository URL.'; err.hidden = false; return; }
+  if (mode === 'path' && !path) { err.textContent = 'Give a folder on this machine.'; err.hidden = false; return; }
+
+  btn.disabled = true;
+  const was = btn.textContent;
+  btn.textContent = 'Adding…';
+  try {
+    const body = { scan: true };
+    if (mode === 'url') body.url = url; else body.path = path;
+    if (project) body.project = project;
+
+    const r = await api('/api/codebases', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    $('in-url').value = '';
+    $('in-path').value = '';
+    $('in-project').value = '';
+    await Promise.all([refreshScans(), refreshProjects()]);
+    // Straight to the scan, so the clone and the analysis are watched in the
+    // same log stream rather than leaving the user on an empty form.
+    if (r && r.scan_id) go(`#/scan/${encodeURIComponent(r.scan_id)}`);
+    else if (r && r.key) go(`#/project/${encodeURIComponent(r.key)}`);
+    else go('#/scans');
+  } catch (e) {
+    err.textContent = e.message;
+    err.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = was;
+  }
+});
+
+fire(
+  (async function boot() {
+    initTheme();
+    setTab('findings');
+    await Promise.all([refreshAuth(), refreshImages(), refreshScans()]);
+    await route();
+    // Wrapped too: an unhandled rejection in the periodic refresh used to kill
+    // the interval silently, leaving the dashboard frozen on stale data.
+    setInterval(() => fire(refreshImages(), 'refreshing images'), 30000);
+  })(),
+  'starting the dashboard'
+);

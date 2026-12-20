@@ -166,7 +166,9 @@ curl -fsSL https://raw.githubusercontent.com/Dhairya-007/opensast/main/install.s
 It never runs a package manager as root on your behalf: it prints the command
 and asks.
 
-**Docker** — nothing to install but Docker itself:
+**Docker** — nothing to install but Docker itself.
+
+On Linux, where the socket is group-owned and the container needs that group:
 
 ```bash
 docker run --rm -p 127.0.0.1:7878:7878 \
@@ -176,6 +178,23 @@ docker run --rm -p 127.0.0.1:7878:7878 \
   -v opensast-state:/state \
   ghcr.io/dhairya-007/opensast
 ```
+
+On macOS with Docker Desktop, the socket is somewhere else and belongs to you,
+so there is no group to add:
+
+```bash
+docker run --rm -p 127.0.0.1:7878:7878 \
+  -v "$HOME/.docker/run/docker.sock:/var/run/docker.sock" \
+  -v "$PWD":/scan:ro \
+  -v opensast-state:/state \
+  ghcr.io/dhairya-007/opensast
+```
+
+The Linux command does not work on macOS, and the difference is not cosmetic:
+`stat -c` is GNU syntax that BSD `stat` rejects outright, and Docker Desktop
+has no `/var/run/docker.sock` at all — it listens on
+`~/.docker/run/docker.sock`, which is why `docker context ls` shows
+`desktop-linux` rather than `default`.
 
 Published for `linux/amd64` and `linux/arm64`. Note `-p 127.0.0.1:7878:7878`:
 inside a container the dashboard binds `0.0.0.0`, because that is the only
@@ -507,12 +526,18 @@ Found a vulnerability in OpenSAST itself? See [SECURITY.md](SECURITY.md).
   OpenSAST points the scanner at the tree so it uses whatever is already built,
   but for full Java results, build the project before scanning.
 - **SonarQube needs a server**, so the `sonar` engine does not work in a
-  throwaway CI runner without one. The other three engines do.
+  throwaway CI runner without one. The other six engines do.
 - **Semgrep, Trivy and OSV-Scanner need network access** to fetch rules, the CVE
   database and the OSV records.
   Fully air-gapped use needs locally mirrored rulesets.
-- **First run is slow**: it pulls four images and warms a vulnerability
-  database. `opensast doctor` shows what is already cached.
+- **First run is slow**: `opensast setup` downloads about 7 GB — roughly 4 GB of
+  analyzer images and 2.9 GB of SonarQube and Postgres — and then waits while
+  Elasticsearch builds its indices. Later runs reuse all of it; `opensast doctor`
+  shows what is already cached.
+- **`sonar-scanner-cli` is published for amd64 only.** On Apple Silicon and
+  other arm64 hosts Docker runs it under emulation, which is slower and prints
+  a platform-mismatch warning on every scan. That warning is expected; the
+  other analyzer images are multi-arch.
 - Community Edition analyzes a single branch. Multi-branch analysis is a paid
   SonarSource feature and OpenSAST does not work around it.
 
