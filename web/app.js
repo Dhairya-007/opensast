@@ -161,7 +161,7 @@ $('btn-auth').addEventListener('click', () => {
 });
 $('btn-auth-cancel').addEventListener('click', () => $('auth-dlg').close());
 
-$('btn-auth-go').addEventListener('click', async () => {
+async function signIn() {
   const err = $('auth-err');
   err.hidden = true;
   const btn = $('btn-auth-go');
@@ -183,6 +183,14 @@ $('btn-auth-go').addEventListener('click', async () => {
   } finally {
     btn.disabled = false;
   }
+}
+
+$('btn-auth-go').addEventListener('click', signIn);
+// `auth-form` is method="dialog", so Enter in the token field closed the dialog
+// instead of signing in — the field looked submittable and silently was not.
+$('auth-form').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  signIn();
 });
 
 $('btn-signout').addEventListener('click', async () => {
@@ -506,7 +514,7 @@ async function route() {
   const h = location.hash.replace(/^#\/?/, '');
   const [what, arg] = h.split('/');
 
-  if (what === 'add') { showPage('add'); return; }
+  if (what === 'add') { showPage('add'); setAddMode($('add-form').dataset.mode || 'url'); return; }
   if (what === 'projects') { showPage('projects'); renderProjectsTable(); return; }
   if (what === 'scans') { showPage('scans'); renderScansTable(); return; }
   if (what === 'project' && arg) { await openProject(decodeURIComponent(arg)); return; }
@@ -1379,6 +1387,81 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('codepane').hidden) closeCode();
 });
 $('btn-welcome-add').addEventListener('click', () => go('#/add'));
+
+// ------------------------------------------------------------ add codebase --
+//
+// The markup for this form, and the `/api/codebases` endpoint behind it, both
+// shipped in 0.1.0. Nothing ever joined them: #btn-add had no handler, the
+// source-type toggle had none either, and the form had no submit listener, so
+// "Add and scan" did nothing from any route. #btn-welcome-add was wired, which
+// is why it went unnoticed — the welcome page is only shown while no scans
+// exist, so the working entry point disappears as soon as you have one, leaving
+// the dead one in the rail.
+
+$('btn-add').addEventListener('click', () => go('#/add'));
+$('btn-add-cancel').addEventListener('click', () => go('#/overview'));
+
+/// Which of the two source fields is in play. The buttons only looked selected.
+function setAddMode(mode) {
+  for (const b of document.querySelectorAll('#page-add .seg-btn')) {
+    b.classList.toggle('is-on', b.dataset.mode === mode);
+    b.setAttribute('aria-pressed', String(b.dataset.mode === mode));
+  }
+  $('fld-url').hidden = mode !== 'url';
+  $('fld-path').hidden = mode !== 'path';
+  $('add-form').dataset.mode = mode;
+  $('add-err').hidden = true;
+}
+
+for (const b of document.querySelectorAll('#page-add .seg-btn')) {
+  b.addEventListener('click', () => setAddMode(b.dataset.mode));
+}
+
+$('add-form').addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const err = $('add-err');
+  const btn = $('btn-add-go');
+  err.hidden = true;
+
+  const mode = $('add-form').dataset.mode || 'url';
+  const url = $('in-url').value.trim();
+  const path = $('in-path').value.trim();
+  const project = $('in-project').value.trim();
+
+  if (mode === 'url' && !url) { err.textContent = 'Give a repository URL.'; err.hidden = false; return; }
+  if (mode === 'path' && !path) { err.textContent = 'Give a folder on this machine.'; err.hidden = false; return; }
+
+  btn.disabled = true;
+  const was = btn.textContent;
+  btn.textContent = 'Adding…';
+  try {
+    const body = { scan: true };
+    if (mode === 'url') body.url = url; else body.path = path;
+    if (project) body.project = project;
+
+    const r = await api('/api/codebases', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+
+    $('in-url').value = '';
+    $('in-path').value = '';
+    $('in-project').value = '';
+    await Promise.all([refreshScans(), refreshProjects()]);
+    // Straight to the scan, so the clone and the analysis are watched in the
+    // same log stream rather than leaving the user on an empty form.
+    if (r && r.scan_id) go(`#/scan/${encodeURIComponent(r.scan_id)}`);
+    else if (r && r.key) go(`#/project/${encodeURIComponent(r.key)}`);
+    else go('#/scans');
+  } catch (e) {
+    err.textContent = e.message;
+    err.hidden = false;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = was;
+  }
+});
 
 (async function boot() {
   initTheme();
