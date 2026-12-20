@@ -977,6 +977,12 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
         c.low,
         c.info
     );
+    let accepted_n = findings.iter().filter(|f| f.suppressed).count();
+    if accepted_n > 0 {
+        println!(
+            "\x1b[2m{accepted_n} accepted finding(s) are listed but not counted above.\x1b[0m"
+        );
+    }
     if let Some(msg) = &scan_row.message {
         println!("\x1b[33mnote:\x1b[0m {msg}");
     }
@@ -995,11 +1001,21 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
             } else {
                 f.file.clone()
             };
+            // Accepted findings stay in the list on purpose — the backlog
+            // should not vanish — but they were printed exactly like live ones,
+            // so the listing showed `critical` rows above a summary reading
+            // "0 critical". The counts were right; only the rows looked wrong.
+            let accepted = if f.suppressed {
+                " \x1b[2m[accepted]\x1b[0m"
+            } else {
+                ""
+            };
             println!(
-                "  \x1b[1m{:<8}\x1b[0m {:<9} {}\n           {} \x1b[2m({})\x1b[0m",
+                "  \x1b[1m{:<8}\x1b[0m {:<9} {}{}\n           {} \x1b[2m({})\x1b[0m",
                 f.severity.as_str(),
                 f.engine.as_str(),
                 truncate(&f.title, 90),
+                accepted,
                 loc,
                 f.rule_id
             );
