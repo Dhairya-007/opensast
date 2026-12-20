@@ -33,3 +33,12 @@ fingerprint:4967095cd13c4227
 # `parses_trufflehog_json_lines`. A credential-shaped literal is the input that
 # test exists to exercise; it grants access to nothing.
 fingerprint:14f9c563384eaf50
+
+# The overview, projects and scans tables are built by the dashboard at runtime:
+# `trow(cells, true)` emits a real header row for each (web/app.js, the three
+# `head.append(trow(...))` calls). SonarQube analyses the static markup, where
+# the table element is still empty, so it cannot see them. Checked before
+# accepting — the headers are genuinely rendered, not missing.
+fingerprint:54449d2503222c2e
+fingerprint:78ce6d7a8e3aec4f
+fingerprint:003c555c2068ecfc

@@ -47,6 +47,19 @@ const state = {
   selected: null,
 };
 
+/// Starts a promise from somewhere that cannot await it — an event handler, a
+/// timer, the boot sequence — and makes the failure visible.
+///
+/// Without it a rejection here is an unhandled promise rejection: the refresh
+/// silently stops, the dashboard keeps showing stale data, and nothing says
+/// why. SonarQube's S9383 flagged all six call sites, which is the first thing
+/// it reported on this codebase after three releases of not running.
+function fire(promise, what) {
+  Promise.resolve(promise).catch((e) => {
+    console.error(`${what} failed:`, e);
+  });
+}
+
 async function api(path, options) {
   const res = await fetch(path, options);
   let body = null;
@@ -147,7 +160,7 @@ $('btn-images').addEventListener('click', async () => {
     $('btn-images').title = e.message;
   } finally {
     b.disabled = false;
-    refreshImages();
+    fire(refreshImages(), 'refreshing images');
   }
 });
 
@@ -190,7 +203,7 @@ $('btn-auth-go').addEventListener('click', signIn);
 // instead of signing in — the field looked submittable and silently was not.
 $('auth-form').addEventListener('submit', (ev) => {
   ev.preventDefault();
-  signIn();
+  fire(signIn(), 'sign-in');
 });
 
 $('btn-signout').addEventListener('click', async () => {
@@ -506,7 +519,7 @@ function showPage(name) {
 }
 
 function go(hash) {
-  if (location.hash === hash) route();
+  if (location.hash === hash) fire(route(), 'routing');
   else location.hash = hash;
 }
 
@@ -633,7 +646,12 @@ function renderProjectsTable() {
     tr.cells[0].className = 'name';
     for (let i = 2; i <= 4; i++) tr.cells[i].className = 'num';
     if (s?.counts?.critical) tr.cells[4].className = 'num pill-crit';
-    tr.cells[5].className = p.path ? 'dim' : 'dim';
+    // Both branches of this were 'dim' — the condition decided nothing.
+    // Whether a path is set is already carried by the cell text ("not set")
+    // and by the title below, so the class is simply constant. Found by
+    // SonarQube's S3923, which is also the first thing that engine reported
+    // here after three releases of not running at all.
+    tr.cells[5].className = 'dim';
     tr.cells[5].title = p.path || 'SonarQube does not store source, so OpenSAST needs the folder before it can scan';
     tr.cells[6].className = 'dim';
     tr.addEventListener('click', () => go(`#/project/${encodeURIComponent(p.key)}`));
@@ -715,7 +733,7 @@ function setTab(name) {
   for (const n of ['findings', 'trends', 'sonar']) {
     $(`tab-${n}`).hidden = n !== name;
   }
-  if (name === 'trends') loadTrend();
+  if (name === 'trends') fire(loadTrend(), 'loading the trend');
   hideTip();
 }
 
@@ -841,7 +859,10 @@ async function refreshResult() {
 
   clearInterval(state.poll);
   if (running) {
-    state.poll = setInterval(() => { refreshResult(); refreshScans(); }, 2500);
+    state.poll = setInterval(() => {
+      fire(refreshResult(), 'refreshing the result');
+      fire(refreshScans(), 'refreshing scans');
+    }, 2500);
   }
 }
 
@@ -1463,10 +1484,15 @@ $('add-form').addEventListener('submit', async (ev) => {
   }
 });
 
-(async function boot() {
-  initTheme();
-  setTab('findings');
-  await Promise.all([refreshAuth(), refreshImages(), refreshScans()]);
-  await route();
-  setInterval(refreshImages, 30000);
-})();
+fire(
+  (async function boot() {
+    initTheme();
+    setTab('findings');
+    await Promise.all([refreshAuth(), refreshImages(), refreshScans()]);
+    await route();
+    // Wrapped too: an unhandled rejection in the periodic refresh used to kill
+    // the interval silently, leaving the dashboard frozen on stale data.
+    setInterval(() => fire(refreshImages(), 'refreshing images'), 30000);
+  })(),
+  'starting the dashboard'
+);
