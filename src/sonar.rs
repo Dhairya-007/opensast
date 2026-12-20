@@ -190,9 +190,23 @@ impl Sonar {
                 )?;
                 log("saved the new admin password");
             } else {
+                // Name the directory. The common way to reach this is not a
+                // hand-set password at all: it is a second state directory.
+                // `setup` rotates the admin password into one `config.json`,
+                // and a later run that reads a different one tries `admin`
+                // and is refused. Blaming the user for something they did not
+                // do, and pointing at a file without saying which, left no way
+                // forward.
                 bail!(
-                    "cannot authenticate to SonarQube as admin. If you set the password by hand, \
-                     put it in config.json as `sonar_password`."
+                    "cannot authenticate to SonarQube as admin.\n  \
+                     This run read its state from {}\n  \
+                     If `opensast setup` ran with a different --home or \
+                     $OPENSAST_HOME, the generated password is in that \
+                     directory's config.json; point this run at the same one.\n  \
+                     If you set the password by hand, put it in {} as \
+                     `sonar_password`.",
+                    dir.display(),
+                    dir.join("config.json").display()
                 );
             }
         }
