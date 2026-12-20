@@ -10,3 +10,26 @@ path:testdata/vulnerable/**
 # The example suppression file documents fingerprint and secret syntax, so it
 # necessarily contains strings that look like credentials.
 path:.opensast-ignore.example
+
+# Three Trufflehog matches on this repository's own source, each checked.
+#
+# Suppressed by fingerprint, not by path: a credential genuinely added to one of
+# these files later should still be reported. If a line moves, the suppression
+# lapses and the finding returns for review, which for a credential is the right
+# default.
+#
+# Note the reasons below name no connection strings. An earlier draft quoted
+# them, and Trufflehog promptly reported this file — which is why
+# .opensast-ignore.example is suppressed wholesale just above.
+
+# The SonarQube JDBC connection URL, in the Rust source and in the Compose file.
+# It carries a host, a port and a database name, and no password: the database
+# password reaches `docker run` by name, with the value in docker's own
+# environment, so it appears neither here nor in argv.
+fingerprint:078aa33fc47c5629
+fingerprint:4967095cd13c4227
+
+# The fixture the Trufflehog JSON parser is tested against, in
+# `parses_trufflehog_json_lines`. A credential-shaped literal is the input that
+# test exists to exercise; it grants access to nothing.
+fingerprint:14f9c563384eaf50
