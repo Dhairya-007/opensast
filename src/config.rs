@@ -29,6 +29,10 @@ pub struct Config {
     /// Replaces the default `admin` password, which SonarQube forces you to change.
     #[serde(default)]
     pub sonar_password: Option<String>,
+    /// The Postgres password, generated per install. `None` on an installation
+    /// that predates it; see `resolve_db_password`.
+    #[serde(default)]
+    pub db_password: Option<String>,
     #[serde(default = "default_engines")]
     pub engines: Vec<String>,
     #[serde(default)]
@@ -121,6 +125,7 @@ impl Default for Config {
             sonar_types: default_sonar_types(),
             sonar_token: None,
             sonar_password: None,
+            db_password: None,
             engines: default_engines(),
             gate: Gate::default(),
             semgrep_rules: default_semgrep_rules(),

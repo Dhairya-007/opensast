@@ -18,7 +18,10 @@ services:
     environment:
       SONAR_JDBC_URL: jdbc:postgresql://db:5432/sonar
       SONAR_JDBC_USERNAME: sonar
-      SONAR_JDBC_PASSWORD: sonar
+      # Matches the default for an installation created before the password
+      # was generated per install. `opensast up` manages the containers now and
+      # reads the value from config.json; this file is kept for reference.
+      SONAR_JDBC_PASSWORD: ${OPENSAST_DB_PASSWORD:-sonar}
       # Elasticsearch refuses to start as root in some environments; this is the
       # documented switch for running SonarQube in a container without tuning
       # the host kernel.
@@ -52,7 +55,7 @@ services:
     container_name: opensast-db
     environment:
       POSTGRES_USER: sonar
-      POSTGRES_PASSWORD: sonar
+      POSTGRES_PASSWORD: ${OPENSAST_DB_PASSWORD:-sonar}
       POSTGRES_DB: sonar
     volumes:
       - pg_data:/var/lib/postgresql/data

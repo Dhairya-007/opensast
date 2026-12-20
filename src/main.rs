@@ -254,6 +254,33 @@ enum HookAction {
     },
 }
 
+/// The database password for this installation, generated once and kept in
+/// config.json.
+///
+/// It was the literal `sonar`, compiled in and the same everywhere. Postgres
+/// only reads `POSTGRES_PASSWORD` when it initialises an empty data directory,
+/// so an installation whose volume already exists is still using `sonar` and
+/// cannot be changed by setting a different value — doing so would lock it out
+/// of its own scan history. Those keep the old password, recorded explicitly so
+/// it is visible rather than implied. Only a fresh volume gets a generated one.
+async fn resolve_db_password(cfg: &mut config::Config, dir: &std::path::Path) -> Result<String> {
+    if let Some(p) = &cfg.db_password {
+        return Ok(p.clone());
+    }
+    let legacy = docker::volume_exists(docker::PG_VOLUME).await;
+    let password = if legacy {
+        "sonar".to_string()
+    } else {
+        format!("Os-{}", &uuid::Uuid::new_v4().simple().to_string()[..20])
+    };
+    cfg.db_password = Some(password.clone());
+    // Persist before the database is created with it: a generated password that
+    // is not written down makes the volume unusable.
+    cfg.save(dir)
+        .context("saving the generated database password")?;
+    Ok(password)
+}
+
 #[tokio::main]
 async fn main() {
     // Logs go to stderr, never stdout: `scan --json` and `report` write
@@ -285,7 +312,7 @@ async fn real_main() -> Result<()> {
             std::fs::create_dir_all(&dir)?;
 
             println!("starting SonarQube Community Edition…");
-            docker::stack_up().await?;
+            docker::stack_up(&resolve_db_password(&mut cfg, &dir).await?).await?;
 
             let sonar_wait = Sonar::new(&cfg);
             sonar_wait
@@ -647,7 +674,7 @@ async fn real_main() -> Result<()> {
 
             println!("\n4/4  starting SonarQube Community Edition");
             std::fs::create_dir_all(&dir)?;
-            docker::stack_up().await?;
+            docker::stack_up(&resolve_db_password(&mut cfg, &dir).await?).await?;
             Sonar::new(&cfg)
                 .wait_until_up(Duration::from_secs(timeout), |m| println!("     {m}"))
                 .await?;
