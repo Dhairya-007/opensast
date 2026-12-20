@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.3] — 2026-12-20
+
 ### Fixed
 
 - **SonarQube analysis never ran.** The scanner resolves the server by the host in `sonar_internal_url`, which is `sonarqube`. Compose published the service under that name; replacing Compose with `docker run` kept the alias for the database and not for SonarQube, so every scan since 0.2.0 failed with `sonarqube: Name or service not known`. The engine this project is named for analysed nothing in 0.2.0, 0.2.1 and 0.2.2 — at INFO level, with the other engines carrying on and the gate still passing. A test now asserts the two names agree.
