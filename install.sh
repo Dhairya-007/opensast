@@ -27,6 +27,7 @@ fi
 
 REPO=Dhairya-007/opensast
 FROM_SOURCE=0
+NEEDS_PATH=""
 for arg in "$@"; do
   case "$arg" in
     --from-source) FROM_SOURCE=1 ;;
@@ -35,7 +36,10 @@ for arg in "$@"; do
   esac
 done
 
-say()  { printf '%s\n' "$*"; }
+# %b, not %s: the messages below use \n for spacing, and %s prints it
+# literally. The first screen of a fresh install read "\nDone." for three
+# releases.
+say()  { printf '%b\n' "$*"; }
 ok()   { printf '  %sok%s    %s\n' "$GREEN" "$RESET" "$*"; }
 warn() { printf '  %swarn%s  %s\n' "$YELLOW" "$RESET" "$*"; }
 bad()  { printf '  %sfail%s  %s\n' "$RED" "$RESET" "$*"; }
@@ -221,7 +225,13 @@ if [ "$FROM_SOURCE" -eq 0 ]; then
 
   case ":$PATH:" in
     *":$DEST:"*) ;;
-    *) warn "$DEST is not on your PATH — add it, or run $BIN directly" ;;
+    *)
+      warn "$DEST is not on your PATH — add it, or run $BIN directly"
+      # Remembered so the fix can be printed at the end, next to the other
+      # commands. The warning alone told people they had a problem and not
+      # how to solve it, and this is the default install path.
+      NEEDS_PATH="$DEST"
+      ;;
   esac
 else
   # ------------------------------------------------------------------- rust --
@@ -262,17 +272,36 @@ else
 fi
 
 step "First-time setup"
-say "${DIM}Downloads the analyzer images (about 1.5 GB) and starts SonarQube.${RESET}"
+say "${DIM}Downloads about 7 GB of analyzer and server images, then starts${RESET}"
+say "${DIM}SonarQube. Most of it is the one-off image pull; later runs reuse them.${RESET}"
 if confirm "Run setup now?"; then
   "$BIN" setup
 else
-  say "\nWhen you are ready:  ${BOLD}$BIN setup${RESET}"
+  # `curl ... | sh` is the route the README leads with, and `confirm` always
+  # declines there because stdin is the pipe, not a terminal. Saying so stops
+  # the skip reading as a failure.
+  if [ ! -t 0 ]; then
+    say "\n  Setup needs a terminal to ask, and this was piped from curl, so it"
+    say "  has been left for you to run:"
+  else
+    say "\n  When you are ready:"
+  fi
+  say "    ${BOLD}$BIN setup${RESET}"
 fi
 
 say "\n${GREEN}Done.${RESET}"
 say "  Scan a repo:   ${BOLD}$BIN scan /path/to/repo${RESET}"
 say "  Dashboard:     ${BOLD}$BIN serve${RESET}  then open http://127.0.0.1:7878"
 say "  Pre-commit:    ${BOLD}$BIN hook install${RESET}"
-if [ "$FROM_SOURCE" -ne 0 ]; then
-  say "\n  Add to your PATH:  ${DIM}sudo ln -sf \"$BIN\" /usr/local/bin/opensast${RESET}"
+# The remedy used to print only for --from-source. That is backwards: a source
+# build leaves the binary in ./target/release where nobody expects it on PATH,
+# but the *default* install drops it in ~/.local/bin, which is not on PATH on a
+# stock macOS or Debian account either — and that is the route the README leads
+# with. Both need it.
+if [ -n "$NEEDS_PATH" ]; then
+  say "\n  Put it on your PATH:"
+  say "    ${BOLD}echo 'export PATH=\"$NEEDS_PATH:\$PATH\"' >> ~/.zshrc && exec \$SHELL${RESET}"
+  say "    ${DIM}(use ~/.bashrc for bash; or run $BIN by its full path)${RESET}"
+elif [ "$FROM_SOURCE" -ne 0 ]; then
+  say "\n  Put it on your PATH:  ${DIM}sudo ln -sf \"$BIN\" /usr/local/bin/opensast${RESET}"
 fi
