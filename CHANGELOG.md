@@ -9,10 +9,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The SonarQube image is pinned to `sonarqube:26.12.0.136340-community`. It was the one analyzer on a moving tag, so the component holding every scan's history could change under an installation without anything in the project changing — the supply-chain problem this repository pins GitHub Actions by SHA to avoid. The pin is the image installations are already running, so nothing upgrades underneath them.
+- `docker-compose.yml` carried the same floating `sonarqube:community` tag and is now pinned to match. `opensast up` no longer uses Compose, but the file is still in the repository and anyone running it directly inherited the hole the pin was meant to close.
 
 ### Fixed
 
 - `opensast up` claimed a generated admin password was "stored in config.json" before storing it. On the path where provisioning then fails, it never was, and the message read like a promise that had been kept.
+- The architecture notes claimed there is no `innerHTML` anywhere in `web/`. There is one — the code viewer assigning highlight.js output, which the README documents and explains. The notes now say the same thing the code and the README do.
 
 ## [0.2.1] — 2026-12-19
 

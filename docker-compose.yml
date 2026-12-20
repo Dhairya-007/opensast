@@ -8,7 +8,9 @@ name: opensast
 
 services:
   sonarqube:
-    image: sonarqube:community
+    # Pinned, like every other analyzer image. A moving tag could change the
+    # component holding all the scan history without anything here changing.
+    image: sonarqube:26.12.0.136340-community
     container_name: opensast-sonarqube
     depends_on:
       db:
