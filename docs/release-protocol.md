@@ -37,8 +37,19 @@ while the usage is still small.
 ## 3. Scan OpenSAST with OpenSAST
 
 ```sh
-opensast scan . --engines semgrep,trivy
+opensast scan .
 ```
+
+Every engine, not a subset. This step used to read
+`--engines semgrep,trivy`, and that is how the worst bug in the project's
+history survived three releases: the SonarQube container was missing the
+network alias the scanner resolves it by, so the `sonar` engine analysed
+nothing from 0.2.0 to 0.2.2 — and the prescribed command excluded `sonar`, so
+the protocol could not see it. The same subset hid Trufflehog reporting
+OpenSAST's own `target/` artifacts and `.git/objects` as leaked credentials.
+
+A check that cannot fail is not a check. If an engine is on by default, this
+step runs it.
 
 The gate must pass. Findings under `testdata/` are suppressed by
 `.opensast-ignore` because that tree is deliberately broken; everything else is
