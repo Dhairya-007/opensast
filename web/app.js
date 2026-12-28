@@ -1238,6 +1238,14 @@ async function select(fp) {
 
   const meta = $('cp-meta');
   meta.replaceChildren();
+  // Where it is comes first: it is the one thing every finding has and the
+  // first thing a reader looks for. It used to appear only in the code box's
+  // header, which is hidden for a finding with no line and no snippet.
+  if (f.file) {
+    const loc = el('span', 'cp-loc', f.line > 0 ? `${f.file}:${f.line}` : f.file);
+    loc.title = 'Location in the scanned codebase';
+    meta.append(loc);
+  }
   meta.append(el('span', null, f.engine));
   meta.append(el('span', null, f.rule_id));
   meta.append(el('span', null, f.category));
@@ -1293,25 +1301,54 @@ function languageFor(path) {
   return LANGS[ext] || null;
 }
 
+/**
+ * The package a line-less finding is about: a dependency's `package`, or the
+ * package a license finding names in its title.
+ */
+function packageOf(f) {
+  if (f.package && f.package.name) return f.package.name;
+  if (f.category === 'license') {
+    const m = /^(.+?) is licensed /.exec(f.title || '');
+    if (m) return m[1];
+  }
+  return null;
+}
+
+/**
+ * The line of a manifest or lockfile that names `pkg`, so a dependency CVE
+ * points at `Django==2.2.0` rather than at the whole of requirements.txt.
+ * Matched as a whole word, case-insensitively, and the first occurrence wins.
+ */
+function lineNaming(lines, pkg) {
+  const esc = pkg.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // `.` counts as part of a name on both sides: `lodash` is not `lodash.merge`.
+  const re = new RegExp(`(^|[^A-Za-z0-9_.-])${esc}($|[^A-Za-z0-9_.-])`, 'i');
+  const i = lines.findIndex((l) => re.test(l));
+  return i < 0 ? 0 : i + 1;
+}
+
 async function showCode(f) {
   const box = $('cp-code');
   const fileLabel = $('cp-file');
   const code = $('code');
 
-  if (!f.file || f.line === 0) {
-    // Dependency findings point at a manifest, not a line; a viewer would be
-    // noise, so show the snippet the engine gave instead.
-    box.hidden = !f.snippet;
+  // Inside a container image, not in the source tree: nothing to open.
+  const inTree = f.file && !f.file.startsWith('image:');
+  if (!inTree) {
+    box.hidden = false;
+    fileLabel.textContent = f.file || 'reported context';
+    code.replaceChildren();
     if (f.snippet) {
-      fileLabel.textContent = f.file || 'reported context';
-      code.replaceChildren();
       renderLines(code, f.snippet.split('\n'), 0, 1, languageFor(f.file || ''));
+    } else {
+      code.append(el('div', 'n', ''), el('div', 'l',
+        f.file ? 'This is inside the scanned image, not the source tree.' : 'The engine gave no location.'));
     }
     return;
   }
 
   box.hidden = false;
-  fileLabel.textContent = `${f.file}:${f.line}`;
+  fileLabel.textContent = f.line > 0 ? `${f.file}:${f.line}` : f.file;
   code.replaceChildren();
   code.append(el('div', 'n', ''), el('div', 'l', 'Loading\u2026'));
 
@@ -1322,18 +1359,30 @@ async function showCode(f) {
   } catch (e) {
     code.replaceChildren();
     // Falling back to the engine's snippet still shows the offending code.
+    const where = f.line > 0 ? `${f.file}:${f.line}` : f.file;
     if (f.snippet) {
-      fileLabel.textContent = `${f.file}:${f.line} \u2014 file unavailable, showing reported lines`;
+      fileLabel.textContent = `${where} \u2014 file unavailable, showing reported lines`;
       renderLines(code, f.snippet.split('\n'), 0, Math.max(1, f.line - 2), languageFor(f.file));
     } else {
+      fileLabel.textContent = `${where} \u2014 file unavailable`;
       code.append(el('div', 'n', ''), el('div', 'l', e.message));
     }
     return;
   }
   if (state.selected !== f.fingerprint) return;
 
+  // A finding with no line, on a manifest: point at the line naming the
+  // package, and say that it was found rather than reported.
+  let hitLine = f.line;
+  const pkg = f.line > 0 ? null : packageOf(f);
+  if (pkg) {
+    hitLine = lineNaming(data.lines, pkg);
+    if (hitLine > 0) fileLabel.textContent = `${f.file}:${hitLine} \u2014 the line naming ${pkg}`;
+  }
+
   code.replaceChildren();
-  renderLines(code, data.lines, f.line, 1, languageFor(f.file), f.end_line || f.line);
+  renderLines(code, data.lines, hitLine, 1, languageFor(f.file),
+    f.line > 0 ? (f.end_line || f.line) : hitLine);
 
   // Put the offending line a little below the top of the viewport rather than
   // flush against it, so its context is visible too.
