@@ -13,6 +13,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **A separate bar for each kind of finding.** `[gate.secret]`, `[gate.dependency]`, `[gate.misconfig]` and `[gate.code]` judge that category by their own limits — a leaked credential can fail the build at `low` while dependencies wait for `critical` — and an empty table makes a category advisory. Available in `.opensast.toml` and in the machine config's `gate.categories`.
 - **Gate on what a change introduced.** `--new-only` (or `new_only = true`) counts only findings that earlier scans of the project had not seen, so an existing backlog stops failing every pull request without disappearing from the report. `--baseline` names what to compare against — a stored scan id, or the `--json` or SARIF output of a main-branch scan kept as a CI artifact — and implies `--new-only`. A scan with nothing to compare against says that every finding counts as new. `--json` reports `gate.new_only` and `gate.new_findings`.
 
+- **Suppressions can expire.** Any `.opensast-ignore` line may end in `expires:YYYY-MM-DD`. From the day after, it no longer suppresses, so the finding counts against the gate again and the scan log names the line to revisit. Scans warn two weeks ahead; a date that does not parse counts as expired rather than as permanent.
+- **Accept a finding from the dashboard.** The finding pane has an **Accept…** button that builds the `.opensast-ignore` line for this finding, its rule or its file, with a reason and a 90-day expiry, ready to copy. The dashboard does not write the file: accepting risk is a change to the repository and should be reviewed as one.
+
 ### Changed
 
 - `--fail-on` now changes only the thresholds: category limits and `new_only` from the policy still apply.

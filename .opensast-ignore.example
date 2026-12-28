@@ -30,3 +30,16 @@ path:testdata/vulnerable/**
 
 # Known: hardcoded credential in a fixture, rotated and inert. TICKET-201.
 # fingerprint:a1b2c3d4e5f60718
+
+# --- With an expiry -----------------------------------------------------------
+# Any line can end in `expires:YYYY-MM-DD`. Through that day it suppresses as
+# usual; from the next day it does not, so the finding counts against the gate
+# again and the scan names the line to revisit. Scans warn two weeks ahead. A
+# date that does not parse counts as already expired, so a typo cannot turn a
+# deadline into a permanent exemption.
+#
+# The dashboard's "Accept…" button on a finding builds these lines for you,
+# with a 90-day expiry by default.
+
+# Waiting on the upstream fix in 4.2.1. TICKET-233.
+# rule:python.requests.security.disabled-cert-validation expires:2027-03-31

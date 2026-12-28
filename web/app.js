@@ -1267,6 +1267,8 @@ async function select(fp) {
     for (const t of tagsList) c.append(el('span', null, t));
     detail.append(c);
   }
+  $('cp-accepted').hidden = !f.suppressed;
+  $('btn-accept').hidden = !!f.suppressed;
 
   await showCode(f);
 }
@@ -1407,8 +1409,83 @@ for (const id of ['f-new', 'f-acc']) {
 }
 $('cp-close').addEventListener('click', closeCode);
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && !$('codepane').hidden) closeCode();
+  // Escape inside a dialog closes the dialog, not the pane behind it.
+  if (e.key === 'Escape' && !$('codepane').hidden && !document.querySelector('dialog[open]')) {
+    closeCode();
+  }
 });
+
+// --------------------------------------------------------- accept finding --
+//
+// Builds the .opensast-ignore line for the selected finding. Nothing is written
+// to the repository: accepting risk is a change someone should review, so the
+// dashboard hands over the line and the commit stays with the person.
+
+/** One line for .opensast-ignore, in the syntax suppress.rs parses. */
+function ignoreLine(f, scope, why, expires) {
+  const pattern = scope === 'rule' ? `rule:${f.rule_id}`
+    : scope === 'path' ? `path:${f.file}`
+    : `fingerprint:${f.fingerprint}`;
+  // A newline would start a second, unintended rule; `#` is already the
+  // comment marker, so anything after it is safe as prose.
+  const reason = (why || '').replace(/[\r\n]+/g, ' ').trim();
+  let line = pattern;
+  if (/^\d{4}-\d{2}-\d{2}$/.test(expires || '')) line += ` expires:${expires}`;
+  if (reason) line += `  # ${reason}`;
+  return line;
+}
+
+function isoDate(d) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+function refreshAcceptLine() {
+  const f = state.findings.find((x) => x.fingerprint === state.selected);
+  if (!f) return;
+  $('accept-line').textContent = ignoreLine(
+    f, $('sel-accept-scope').value, $('in-accept-why').value, $('in-accept-expires').value);
+  $('accept-copied').hidden = true;
+}
+
+$('btn-accept').addEventListener('click', () => {
+  const f = state.findings.find((x) => x.fingerprint === state.selected);
+  if (!f) return;
+  // A path rule for a finding with no file would accept everything.
+  $('sel-accept-scope').querySelector('option[value="path"]').disabled = !f.file;
+  $('sel-accept-scope').value = 'fingerprint';
+  $('in-accept-why').value = '';
+  // Ninety days by default: long enough to fix, short enough to be revisited.
+  const due = new Date();
+  due.setDate(due.getDate() + 90);
+  $('in-accept-expires').min = isoDate(new Date());
+  $('in-accept-expires').value = isoDate(due);
+  refreshAcceptLine();
+  $('accept-dlg').showModal();
+  $('in-accept-why').focus();
+});
+for (const id of ['sel-accept-scope', 'in-accept-why', 'in-accept-expires']) {
+  $(id).addEventListener('input', refreshAcceptLine);
+  $(id).addEventListener('change', refreshAcceptLine);
+}
+// Enter in the reason field would submit the form and close the dialog
+// before anything was copied.
+$('accept-form').addEventListener('submit', (e) => e.preventDefault());
+$('btn-accept-copy').addEventListener('click', async () => {
+  const text = $('accept-line').textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    $('accept-copied').hidden = false;
+  } catch {
+    // No clipboard permission: select the line so a manual copy is one keystroke.
+    const r = document.createRange();
+    r.selectNodeContents($('accept-line'));
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(r);
+  }
+});
+$('btn-accept-close').addEventListener('click', () => $('accept-dlg').close());
 $('btn-welcome-add').addEventListener('click', () => go('#/add'));
 
 // ------------------------------------------------------------ add codebase --

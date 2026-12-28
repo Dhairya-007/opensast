@@ -517,6 +517,34 @@ Commit the file. A suppression is a decision to accept risk and deserves the
 same review as any other change. See
 [`.opensast-ignore.example`](.opensast-ignore.example).
 
+### Acceptance that runs out
+
+"Temporary" acceptance that nobody revisits is how an accepted risk becomes a
+permanent one. Any line can end in an expiry date:
+
+```gitignore
+# Waiting on the upstream fix in 4.2.1. TICKET-233.
+rule:python.requests.security.disabled-cert-validation expires:2027-03-31
+```
+
+Through that day it suppresses as usual. From the next, it does not: the
+finding counts against the gate again, and the scan says which line to revisit:
+
+```
+ INFO .opensast-ignore:14 has expired and no longer applies: rule:python.requests… expires:2027-03-31
+```
+
+Scans warn two weeks ahead. A date that does not parse counts as already
+expired, so a typo cannot turn a deadline into an exemption.
+
+### Accepting from the dashboard
+
+Select a finding and press **Accept…**. Choose the scope — this finding, every
+finding from its rule, or every finding in its file — give a reason and an
+expiry (90 days unless you change it), and the dashboard hands you the exact
+line to paste into `.opensast-ignore`. It does not write the file itself:
+accepting risk is a change to the repository, and it should arrive as one.
+
 ## In CI
 
 `scan` exits non-zero when the gate fails, so it drops straight into a pipeline.

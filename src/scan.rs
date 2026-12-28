@@ -262,6 +262,26 @@ pub async fn run(
     // Suppressions are read from the repository being scanned, so the list
     // travels with the code and is reviewed like any other change.
     let suppressions = Suppressions::load(&source);
+    // An expired acceptance is a decision someone has to make again, so name
+    // the line to edit rather than just letting the counts rise.
+    for e in suppressions.expired() {
+        log(&format!(
+            "{}:{} has expired and no longer applies: {}",
+            Suppressions::FILENAME,
+            e.line,
+            e.text
+        ))
+        .await;
+    }
+    for (e, left) in suppressions.expiring_soon() {
+        log(&format!(
+            "{}:{} expires in {left} day(s): {}",
+            Suppressions::FILENAME,
+            e.line,
+            e.text
+        ))
+        .await;
+    }
     if !suppressions.is_empty() {
         let n = apply_suppressions(&suppressions, &mut merged);
         log(&format!(
