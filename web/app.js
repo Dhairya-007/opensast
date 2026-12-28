@@ -527,13 +527,18 @@ function go(hash) {
 
 async function route() {
   const h = location.hash.replace(/^#\/?/, '');
-  const [what, arg] = h.split('/');
+  const [what, arg, fp] = h.split('/');
 
   if (what === 'add') { showPage('add'); setAddMode($('add-form').dataset.mode || 'url'); return; }
   if (what === 'projects') { showPage('projects'); renderProjectsTable(); return; }
   if (what === 'scans') { showPage('scans'); renderScansTable(); return; }
   if (what === 'project' && arg) { await openProject(decodeURIComponent(arg)); return; }
-  if (what === 'scan' && arg) { await openScan(decodeURIComponent(arg)); return; }
+  if (what === 'scan' && arg) {
+    await openScan(decodeURIComponent(arg));
+    // `#/scan/<id>/<fingerprint>` opens one finding: a link to send someone.
+    if (fp) await select(decodeURIComponent(fp));
+    return;
+  }
 
   // Default: the overview, unless there is nothing to show yet.
   if (!state.scans.length && !state.projects.length) { showPage('welcome'); return; }
@@ -608,6 +613,17 @@ function renderOverview() {
     body.append(tr);
   }
   tbl.append(body);
+  alignHeads(tbl);
+}
+
+/** Right-aligns a header over a column whose cells are numbers, so a count
+ * sits under its label instead of across the column from it. */
+function alignHeads(tbl) {
+  const first = tbl.tBodies[0] && tbl.tBodies[0].rows[0];
+  if (!first || !tbl.tHead) return;
+  [...tbl.tHead.rows[0].cells].forEach((th, i) => {
+    if (first.cells[i] && first.cells[i].classList.contains('num')) th.classList.add('num');
+  });
 }
 
 function trow(cells, isHead) {
@@ -669,6 +685,7 @@ function renderProjectsTable() {
     body.append(tr);
   }
   tbl.append(body);
+  alignHeads(tbl);
 }
 
 // ----------------------------------------------------------------- scans --
@@ -718,6 +735,7 @@ function renderScansTable() {
     tr.append(td); body.append(tr);
   }
   tbl.append(body);
+  alignHeads(tbl);
 }
 
 // --------------------------------------------------------------- project --
@@ -1624,7 +1642,9 @@ $('add-form').addEventListener('submit', async (ev) => {
 async function openSession() {
   const m = /(?:^#|&)token=([A-Za-z0-9_-]{16,128})(?:&|$)/.exec(location.hash);
   if (!m) return;
-  history.replaceState(null, '', location.pathname + location.search);
+  // Keep any route beside it: `#/scan/abc&token=…` opens that scan.
+  const rest = location.hash.replace(/(^#|&)token=[A-Za-z0-9_-]+/, '$1').replace(/^#&/, '#').replace(/&$/, '');
+  history.replaceState(null, '', location.pathname + location.search + (rest === '#' ? '' : rest));
   const res = await fetch('/api/session', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

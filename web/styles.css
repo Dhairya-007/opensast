@@ -538,7 +538,7 @@ button, input { font: inherit; color: inherit; }
 .rating {
   display: inline-grid; place-items: center;
   width: 21px; height: 21px; border-radius: 50%;
-  font-size: 12px; font-weight: 700; font-family: var(--mono);
+  font-size: 12px; font-weight: 600; font-family: var(--mono);
   color: #fff;
 }
 .rating.r1 { background: #1d6b3f; }
@@ -548,7 +548,7 @@ button, input { font: inherit; color: inherit; }
 .rating.r5 { background: #a2152a; }
 
 .gate-pill {
-  font-size: 11px; font-weight: 700; font-family: var(--mono);
+  font-size: 11px; font-weight: 600; font-family: var(--mono);
   letter-spacing: .02em; padding: 2px 7px; border-radius: 3px;
 }
 .gate-pill.ok  { background: var(--ok); color: #fff; }
@@ -964,3 +964,198 @@ dialog::backdrop { background: rgb(8 11 18 / 55%); }
   font-weight: 600;
   word-break: break-all;
 }
+
+/* ===================================================================
+   0.3.0 refresh.
+
+   Layout and restraint after the Vercel design analysis in
+   voltagent/awesome-design-md: a neutral surface ladder (soft page,
+   white cards, inset panels) held by hairlines, ink-filled primary
+   actions, a 4 px grid, 6/8/12 px radii, stacked shadows with an inset
+   ring instead of heavy drops, weight 600 as the ceiling with negative
+   tracking on headings, and mono kept for the technical layer — paths,
+   rule ids, table headers. OpenSAST keeps its own mark, accent and
+   severity colours, and loads no web fonts: the dashboard makes no
+   requests beyond its own server and the pinned highlight.js.
+
+   Declared after everything above so the cascade, not a rewrite, does
+   the work; ids and classes the script depends on are untouched.
+   =================================================================== */
+:root {
+  --bg:        #fafafa;
+  --surface:   #ffffff;
+  --surface-2: #f5f5f5;
+  --line:      #e5e5e5;
+  --line-soft: #eeeeee;
+  --ink:       #171717;
+  --ink-2:     #4d4d4d;
+  --ink-3:     #6b6b6b;
+  --accent-wash: #edf2fd;
+  --grid:      #efefef;
+
+  --primary:    #171717;
+  --on-primary: #ffffff;
+  --r-sm: 6px;
+  --r-md: 8px;
+  --r-lg: 12px;
+  --ring: 0 0 0 1px rgba(0, 0, 0, .08);
+  --shadow-sm: 0 1px 1px rgba(0, 0, 0, .02), 0 2px 2px rgba(0, 0, 0, .04);
+  --shadow-lg: 0 1px 1px rgba(0, 0, 0, .02), 0 8px 16px -4px rgba(0, 0, 0, .04),
+               0 24px 32px -8px rgba(0, 0, 0, .06);
+
+  --sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  --bar: 56px;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]):not([data-theme="auto-light"]) {
+    --bg:        #0a0a0a;
+    --surface:   #111111;
+    --surface-2: #1a1a1a;
+    --line:      #2e2e2e;
+    --line-soft: #222222;
+    --ink:       #ededed;
+    --ink-2:     #a1a1a1;
+    --ink-3:     #8f8f8f;
+    --accent-wash: #141d33;
+    --grid:      #222222;
+    --primary:    #ededed;
+    --on-primary: #0a0a0a;
+    --ring: 0 0 0 1px rgba(255, 255, 255, .08);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, .5);
+    --shadow-lg: 0 8px 24px -4px rgba(0, 0, 0, .6), 0 24px 48px -12px rgba(0, 0, 0, .5);
+  }
+}
+
+:root[data-theme="dark"] {
+  --bg:        #0a0a0a;
+  --surface:   #111111;
+  --surface-2: #1a1a1a;
+  --line:      #2e2e2e;
+  --line-soft: #222222;
+  --ink:       #ededed;
+  --ink-2:     #a1a1a1;
+  --ink-3:     #8f8f8f;
+  --accent-wash: #141d33;
+  --grid:      #222222;
+  --primary:    #ededed;
+  --on-primary: #0a0a0a;
+  --ring: 0 0 0 1px rgba(255, 255, 255, .08);
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, .5);
+  --shadow-lg: 0 8px 24px -4px rgba(0, 0, 0, .6), 0 24px 48px -12px rgba(0, 0, 0, .5);
+}
+
+body { letter-spacing: -0.006em; }
+h1, h2, h3 { font-weight: 600; }
+.page-head h1, #r-title { letter-spacing: -0.03em; }
+.page-head h2, .card-head h2, .card-head h3 { letter-spacing: -0.015em; }
+
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+/* Chrome: a translucent bar over the page, a rail that is part of the
+   page rather than a second panel, and an active item shown as a raised
+   surface instead of a coloured wash. */
+.topbar {
+  background: color-mix(in srgb, var(--surface) 84%, transparent);
+  -webkit-backdrop-filter: saturate(180%) blur(10px);
+  backdrop-filter: saturate(180%) blur(10px);
+  border-bottom: 1px solid var(--line);
+}
+.rail { background: var(--bg); border-right: 1px solid var(--line-soft); padding: 16px 12px; gap: 4px; }
+.rail-item { border-radius: var(--r-sm); padding: 8px 12px; color: var(--ink-2); }
+.rail-item:hover { background: var(--surface-2); color: var(--ink); }
+.rail-item.is-on { background: var(--surface); color: var(--ink); box-shadow: var(--ring), var(--shadow-sm); }
+.rail-item.is-action { color: var(--ink); }
+.content { padding: 32px 32px 96px; }
+
+/* Surfaces: hairline plus a soft stacked shadow, never a heavy drop. */
+.card, .tile, .verdict, .codepane, .form-card, .sonar-panel {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-sm);
+}
+.verdict { border-left-width: 3px; padding: 20px 24px; }
+.codepane { overflow: hidden; }
+.card-head { padding: 12px 16px; border-bottom-color: var(--line-soft); }
+.tile { padding: 16px; gap: 4px; }
+
+/* Actions: ink for the primary, a white hairline button for the rest,
+   one 6 px radius and one 32 px height everywhere in the app. */
+.btn, .btn-ghost, .btn-danger {
+  display: inline-flex; align-items: center; justify-content: center;
+  height: 32px; padding: 0 12px;
+  border-radius: var(--r-sm);
+  font-size: 13.5px; font-weight: 500; letter-spacing: -0.01em;
+}
+.btn { background: var(--primary); color: var(--on-primary); border-color: var(--primary); }
+.btn:hover { filter: none; opacity: .86; }
+.btn[disabled] { opacity: .45; }
+.btn-ghost { background: var(--surface); color: var(--ink); border-color: var(--line); box-shadow: var(--shadow-sm); }
+.btn-ghost:hover { border-color: var(--ink-3); }
+.btn-sm { height: 28px; padding: 0 10px; font-size: 12.5px; }
+.btn-danger { background: var(--surface); }
+
+/* Inputs: 32 px, hairline, a focus ring in the accent's wash. */
+.toolbar input[type="search"], .fld input, .fld select {
+  height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-sm);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--shadow-sm);
+  transition: border-color .12s ease, box-shadow .12s ease;
+}
+.toolbar input[type="search"]:focus, .fld input:focus, .fld select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-wash);
+}
+.toolbar { border-bottom-color: var(--line-soft); padding-bottom: 16px; gap: 8px; }
+
+/* Filters and tabs: monochrome selection, so colour stays meaningful —
+   severity, and the accent for links and focus. */
+.chip { height: 28px; display: inline-flex; align-items: center; padding: 0 12px; border-radius: 999px; border-color: var(--line); }
+.chip:hover { border-color: var(--ink-3); }
+.chip.is-on { background: var(--primary); border-color: var(--primary); color: var(--on-primary); }
+.tabs { border-bottom-color: var(--line); gap: 4px; }
+.tab { padding: 8px 12px; color: var(--ink-3); }
+.tab:hover { color: var(--ink); }
+.tab.is-on { color: var(--ink); border-bottom-color: var(--ink); }
+.seg { border-radius: var(--r-sm); }
+
+/* The technical layer speaks mono: table headers and group labels as
+   small uppercase captions. */
+.tbl th, .fgroup > h3 {
+  font: 500 11px/1.4 var(--mono);
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--ink-3);
+}
+.tbl th { background: var(--surface-2); }
+.tbl th, .tbl td { padding: 10px 16px; border-bottom-color: var(--line-soft); }
+.fgroup { margin-top: 24px; }
+.fgroup > h3 { margin-bottom: 8px; }
+
+/* Findings: hairline rows that keep the severity rail, a selection shown
+   as an inset surface rather than a tint. */
+.finding { border-color: var(--line-soft); }
+.finding:first-of-type { border-top-right-radius: var(--r-md); }
+.finding.is-sel { background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--line); }
+.tag { border-radius: 999px; padding: 1px 8px; font-weight: 500; }
+.gate-pill { border-radius: 999px; }
+.cp-head { padding: 12px 16px; }
+.cp-meta, .cp-actions { padding: 8px 16px; }
+.cp-detail { padding: 12px 16px; }
+.cp-file { padding: 8px 16px; background: var(--surface-2); }
+.cwe span { border-radius: 999px; }
+
+/* Dialogs: the largest radius and the only large shadow. */
+dialog { border: 1px solid var(--line); border-radius: var(--r-lg); box-shadow: var(--shadow-lg); }
+dialog::backdrop { background: rgb(0 0 0 / 40%); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px); }
+.dlg-body { padding: 24px; gap: 16px; }
+.dlg-body h2 { font-size: 17px; letter-spacing: -0.02em; }
+.accept-line { border-radius: var(--r-sm); background: var(--surface-2); }
+.auth-banner { text-align: center; font-weight: 500; }
+.tbl th.num { text-align: right; }
