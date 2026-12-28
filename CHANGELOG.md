@@ -16,6 +16,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Suppressions can expire.** Any `.opensast-ignore` line may end in `expires:YYYY-MM-DD`. From the day after, it no longer suppresses, so the finding counts against the gate again and the scan log names the line to revisit. Scans warn two weeks ahead; a date that does not parse counts as expired rather than as permanent.
 - **Accept a finding from the dashboard.** The finding pane has an **Accept…** button that builds the `.opensast-ignore` line for this finding, its rule or its file, with a reason and a 90-day expiry, ready to copy. The dashboard does not write the file: accepting risk is a change to the repository and should be reviewed as one.
 
+- **`opensast fixes`: what to upgrade, not just what is wrong.** Dependency findings become one line per package with the lowest version that fixes every advisory on it, the advisories it settles by severity, and the files that pin it. Backported fixes keep you on your release line (Django 2.2.0 → 2.2.28, not 4.0.4), the same version in two lockfiles is one line, and advisories with no published fix are listed separately rather than dropped. The scan summary points at it, the HTML report opens with an Upgrades table, and `scan --json` carries it as `upgrades`. Findings now carry the package as data (`package` in JSON and the database, migrated automatically) instead of only in the remediation sentence.
+
 ### Changed
 
 - `--fail-on` now changes only the thresholds: category limits and `new_only` from the policy still apply.
@@ -24,6 +26,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- OSV's fix advice took the first `fixed` event anywhere in the advisory, which could belong to a different package in the same record or to an older release line than the one installed. It now reads only this package's ranges and names the fix above the installed version. Trivy's advice, given a list like "2.2.28, 3.2.13, 4.0.4", names the one for your branch instead of repeating the list.
 - `--fail-on` accepted any string and treated an unrecognised one as `info`, so `--fail-on hgih` failed every build on informational findings. It now names the valid levels and stops.
 - `opensast engines` and the scan summary misaligned the `trufflehog` row, whose name is one character wider than the column.
 - Documentation that still described three or four engines: the CI example (which also compiled from source instead of using the release binary), the pipeline diagram, the severity section, the contributing note and the trademark notice. The CLI table now lists `setup`, `pull` and `explain`, and the pre-commit example no longer pins `v0.1.0`.
