@@ -85,3 +85,53 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo install cargo-audit --locked
       - run: cargo audit
+
+  # The unit suite never runs an analyzer, so it cannot see the failure that
+  # matters most: an engine that runs and finds nothing. SonarQube analysed
+  # nothing for three releases because no check exercised it. This job runs
+  # every engine on the deliberately vulnerable fixture, through the action
+  # itself, then again with no network from what `offline prepare` fetched.
+  engines:
+    name: every engine, end to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # The fixture has critical findings on purpose, so the gate fails and the
+      # step exits 1. What is checked is the result, in the next step.
+      - name: Scan the fixture through the action
+        id: scan
+        uses: ./
+        continue-on-error: true
+        with:
+          from-source: "true"
+          path: testdata/vulnerable
+          engines: semgrep,gitleaks,trivy,osv,checkov,trufflehog
+          sarif: fixture.sarif
+
+      - name: Every engine finished, and the ones that should find something did
+        env:
+          RESULT: ${{ steps.scan.outputs.json }}
+        run: python3 .github/check_engines.py "$RESULT" online
+
+      - name: The action wrote SARIF and a summary
+        run: |
+          test -s fixture.sarif
+          python3 -c "import json; d = json.load(open('fixture.sarif')); assert d['runs'][0]['results'], 'no SARIF results'"
+          grep -q "OpenSAST: quality gate" "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare for offline scanning
+        run: opensast offline prepare testdata/vulnerable
+
+      - name: Scan the fixture with no network
+        run: |
+          set +e
+          opensast scan testdata/vulnerable --offline \
+            --engines semgrep,gitleaks,trivy,osv,checkov,trufflehog \
+            --json --no-gate > "$RUNNER_TEMP/offline.json"
+          python3 .github/check_engines.py "$RUNNER_TEMP/offline.json" offline "$RESULT"
+        env:
+          RESULT: ${{ steps.scan.outputs.json }}
