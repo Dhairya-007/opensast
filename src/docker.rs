@@ -124,6 +124,10 @@ pub struct ContainerRun<'a> {
     /// in /proc/<pid>/environ, which only the owner can read, instead of
     /// /proc/<pid>/cmdline, which is world-readable.
     pub secret_env: Vec<(String, String)>,
+    /// Extra read-write mounts as (host, container). Only ever directories in
+    /// the state directory — offline databases — never anything from the
+    /// tree being scanned, which stays read-only at /src.
+    pub mounts: Vec<(std::path::PathBuf, String)>,
 }
 
 pub async fn run_scanner(run: ContainerRun<'_>) -> Result<Output> {
@@ -146,6 +150,12 @@ pub async fn run_scanner(run: ContainerRun<'_>) -> Result<Output> {
     args.push(format!("{}:/src:ro", source.display()));
     args.push("-v".into());
     args.push(format!("{}:/out", out_dir.display()));
+    for (host, inside) in &run.mounts {
+        std::fs::create_dir_all(host)?;
+        let host = host.canonicalize()?;
+        args.push("-v".into());
+        args.push(format!("{}:{inside}", host.display()));
+    }
     args.extend(argv(&["-w", "/src"]));
     match run.network {
         Some(net) => args.extend(argv(&["--network", net])),

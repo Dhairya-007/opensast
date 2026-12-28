@@ -30,6 +30,8 @@ pub struct Plan {
     /// as (name, contents). `/out` is already mounted, so this is how an engine
     /// hands the container something that is baked into the binary.
     pub staged_files: Vec<(String, String)>,
+    /// Extra mounts as (host, container), for offline databases.
+    pub mounts: Vec<(std::path::PathBuf, String)>,
 }
 
 pub trait Engine: Send + Sync {
@@ -66,7 +68,10 @@ pub async fn run(
     out_dir: &Path,
     survey: &Survey,
 ) -> Result<(Vec<Finding>, String)> {
-    let plan = e.plan(cfg, survey);
+    let mut plan = e.plan(cfg, survey);
+    if let Some(offline) = &cfg.offline {
+        crate::offline::adapt(e.id(), &mut plan, offline)?;
+    }
     for (name, contents) in &plan.staged_files {
         let path = out_dir.join(name);
         if let Some(parent) = path.parent() {
@@ -86,6 +91,7 @@ pub async fn run(
         network: plan.network.as_deref(),
         env: plan.env,
         secret_env: vec![],
+        mounts: plan.mounts,
     })
     .await?;
 
@@ -201,6 +207,10 @@ const BUNDLED_RULES_DIR: &str = "opensast";
 /// cover the mistakes that are specific to a device — exported components,
 /// cleartext traffic, keys in the bundle, insecure local storage — and have
 /// nothing to say about a server.
+/// Every pack `mobile_rule_packs` can choose, so offline preparation can
+/// fetch them all without knowing which trees will be scanned.
+pub const ALL_MOBILE_PACKS: &[&str] = &["p/mobsfscan", "p/kotlin", "p/swift", "p/react-native"];
+
 fn mobile_rule_packs(mobile: &BTreeSet<Mobile>) -> Vec<&'static str> {
     let mut packs = vec![];
     if mobile.contains(&Mobile::Android) {
@@ -292,6 +302,7 @@ impl Engine for Semgrep {
             report_file: Some("semgrep.json".into()),
             ok_codes: vec![0, 1],
             staged_files,
+            mounts: vec![],
         }
     }
 
@@ -410,6 +421,7 @@ impl Engine for Gitleaks {
             report_file: Some("gitleaks.json".into()),
             ok_codes: vec![0, 1],
             staged_files: vec![],
+            mounts: vec![],
         }
     }
 
@@ -492,6 +504,7 @@ impl Engine for Trivy {
             report_file: Some("trivy.json".into()),
             ok_codes: vec![0],
             staged_files: vec![],
+            mounts: vec![],
         }
     }
 
@@ -634,6 +647,7 @@ impl Engine for Osv {
             // 1 means it found something, which is the normal case, not a failure.
             ok_codes: vec![0, 1],
             staged_files: vec![],
+            mounts: vec![],
         }
     }
 
@@ -824,6 +838,7 @@ impl Engine for Checkov {
             report_file: Some("results_json.json".into()),
             ok_codes: vec![0],
             staged_files: vec![],
+            mounts: vec![],
         }
     }
 
@@ -932,6 +947,7 @@ impl Engine for Trufflehog {
             report_file: None,
             ok_codes: vec![0],
             staged_files: vec![],
+            mounts: vec![],
         }
     }
 
