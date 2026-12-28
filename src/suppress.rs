@@ -7,8 +7,16 @@
 //!
 //! Suppressed findings are kept and marked rather than dropped, so the backlog
 //! stays visible instead of silently disappearing.
+//!
+//! A line may end in `expires:YYYY-MM-DD`. After that date it stops matching,
+//! so the finding counts against the gate again: "temporary" acceptance that
+//! nobody revisits is how an accepted risk becomes a permanent one.
 
 use std::path::Path;
+use time::Date;
+
+/// How far ahead an expiry is worth warning about.
+const EXPIRY_WARNING_DAYS: i64 = 14;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Matcher {
@@ -20,9 +28,28 @@ pub enum Matcher {
     Path(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub matcher: Matcher,
+    /// 1-based, for messages that point at the line to edit.
+    pub line: usize,
+    /// The line as written, without its comment.
+    pub text: String,
+    pub expires: Option<Expiry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Expiry {
+    On(Date),
+    /// `expires:` with something that is not a date. Treated as already
+    /// expired: a typo must not turn a deadline into a permanent exemption.
+    Invalid,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Suppressions {
-    rules: Vec<Matcher>,
+    rules: Vec<Entry>,
+    today: Option<Date>,
 }
 
 impl Suppressions {
@@ -37,23 +64,82 @@ impl Suppressions {
     }
 
     pub fn parse(text: &str) -> Suppressions {
+        Self::parse_at(text, time::OffsetDateTime::now_utc().date())
+    }
+
+    /// `parse`, with "today" fixed so expiry can be tested.
+    pub fn parse_at(text: &str, today: Date) -> Suppressions {
         let mut rules = vec![];
-        for raw in text.lines() {
+        for (i, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
                 continue;
             }
-            let rule = match line.split_once(':') {
+            // `expires:` is a trailing word, so it never collides with a path
+            // or rule pattern, which are one word each.
+            let (pattern, expires) = match line.rsplit_once(char::is_whitespace) {
+                Some((head, tail)) if tail.starts_with("expires:") => (
+                    head.trim(),
+                    Some(parse_date(&tail["expires:".len()..]).map_or(Expiry::Invalid, Expiry::On)),
+                ),
+                _ => (line, None),
+            };
+            let matcher = match pattern.split_once(':') {
                 Some(("fingerprint", v)) => Matcher::Fingerprint(v.trim().to_string()),
                 Some(("rule", v)) => Matcher::RuleId(v.trim().to_string()),
                 Some(("path", v)) => Matcher::Path(v.trim().to_string()),
                 // A bare line is the common case: treat it as a path pattern,
                 // which is what .gitignore trains people to expect.
-                _ => Matcher::Path(line.to_string()),
+                _ => Matcher::Path(pattern.to_string()),
             };
-            rules.push(rule);
+            rules.push(Entry {
+                matcher,
+                line: i + 1,
+                text: line.to_string(),
+                expires,
+            });
         }
-        Suppressions { rules }
+        Suppressions {
+            rules,
+            today: Some(today),
+        }
+    }
+
+    fn is_live(&self, e: &Entry) -> bool {
+        match (e.expires, self.today) {
+            (None, _) => true,
+            (Some(Expiry::Invalid), _) => false,
+            // The expiry date is the last day it applies.
+            (Some(Expiry::On(d)), Some(today)) => today <= d,
+            (Some(Expiry::On(_)), None) => true,
+        }
+    }
+
+    /// Entries past their date, or with a date that could not be read. These
+    /// no longer suppress anything.
+    pub fn expired(&self) -> Vec<&Entry> {
+        self.rules
+            .iter()
+            .filter(|e| e.expires.is_some() && !self.is_live(e))
+            .collect()
+    }
+
+    /// Entries still live that expire within `EXPIRY_WARNING_DAYS`, with the
+    /// days left.
+    pub fn expiring_soon(&self) -> Vec<(&Entry, i64)> {
+        let Some(today) = self.today else {
+            return vec![];
+        };
+        self.rules
+            .iter()
+            .filter_map(|e| match e.expires {
+                Some(Expiry::On(d)) if today <= d => {
+                    let left = (d - today).whole_days();
+                    (left <= EXPIRY_WARNING_DAYS).then_some((e, left))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -65,12 +151,26 @@ impl Suppressions {
     }
 
     pub fn matches(&self, fingerprint: &str, rule_id: &str, file: &str) -> bool {
-        self.rules.iter().any(|r| match r {
-            Matcher::Fingerprint(fp) => fp == fingerprint,
-            Matcher::RuleId(pat) => glob_match(pat, rule_id),
-            Matcher::Path(pat) => glob_match(pat, file),
-        })
+        self.rules
+            .iter()
+            .filter(|e| self.is_live(e))
+            .any(|e| match &e.matcher {
+                Matcher::Fingerprint(fp) => fp == fingerprint,
+                Matcher::RuleId(pat) => glob_match(pat, rule_id),
+                Matcher::Path(pat) => glob_match(pat, file),
+            })
     }
+}
+
+/// `YYYY-MM-DD`, strictly: a date that only nearly parses is a typo.
+fn parse_date(s: &str) -> Option<Date> {
+    let mut it = s.split('-');
+    let (y, m, d) = (it.next()?, it.next()?, it.next()?);
+    if it.next().is_some() || y.len() != 4 || m.len() != 2 || d.len() != 2 {
+        return None;
+    }
+    let month = time::Month::try_from(m.parse::<u8>().ok()?).ok()?;
+    Date::from_calendar_date(y.parse().ok()?, month, d.parse().ok()?).ok()
 }
 
 /// Minimal glob: `*` within a path segment, `**` across segments, `?` for one
@@ -164,6 +264,79 @@ mod tests {
         assert!(s.matches("zzz", "other", "tests/test_a.py"));
         assert!(s.matches("zzz", "other", "vendor/lib.go"));
         assert!(!s.matches("zzz", "other", "src/a.py"));
+    }
+
+    fn day(y: i32, m: u8, d: u8) -> Date {
+        Date::from_calendar_date(y, time::Month::try_from(m).unwrap(), d).unwrap()
+    }
+
+    #[test]
+    fn an_expired_line_stops_suppressing() {
+        let text = "rule:python.django.csrf-exempt expires:2027-03-01  # TICKET-184\n";
+        // The expiry date itself is the last day it applies.
+        let before = Suppressions::parse_at(text, day(2027, 3, 1));
+        assert!(before.matches("x", "python.django.csrf-exempt", "a.py"));
+        assert!(before.expired().is_empty());
+
+        let after = Suppressions::parse_at(text, day(2027, 3, 2));
+        assert!(!after.matches("x", "python.django.csrf-exempt", "a.py"));
+        let gone = after.expired();
+        assert_eq!(gone.len(), 1);
+        assert_eq!(gone[0].line, 1);
+        assert_eq!(
+            gone[0].text,
+            "rule:python.django.csrf-exempt expires:2027-03-01"
+        );
+    }
+
+    #[test]
+    fn a_malformed_date_counts_as_expired() {
+        for bad in ["2027-3-1", "2027-02-30", "next-friday", "", "2027-03-01-01"] {
+            let s =
+                Suppressions::parse_at(&format!("path:tests/** expires:{bad}"), day(2026, 1, 1));
+            assert!(
+                !s.matches("x", "r", "tests/a.py"),
+                "{bad:?} must not suppress"
+            );
+            assert_eq!(s.expired().len(), 1, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn expiry_is_warned_about_two_weeks_ahead() {
+        let s = Suppressions::parse_at(
+            "fingerprint:aa expires:2027-03-10\nfingerprint:bb expires:2027-06-01\nfingerprint:cc\n",
+            day(2027, 3, 1),
+        );
+        let soon = s.expiring_soon();
+        assert_eq!(soon.len(), 1);
+        assert_eq!(soon[0].0.text, "fingerprint:aa expires:2027-03-10");
+        assert_eq!(soon[0].1, 9);
+    }
+
+    /// The exact shapes the dashboard's Accept dialog emits (`ignoreLine` in
+    /// app.js), so the line it hands over is one this parser honours.
+    #[test]
+    fn lines_built_by_the_dashboard_parse_as_intended() {
+        let s = Suppressions::parse_at(
+            "fingerprint:a1b2c3d4e5f60718 expires:2027-03-28  # Rotated and inert. TICKET-201\n\
+             rule:python.django.csrf-exempt expires:2027-03-28\n\
+             path:app/views.py  # No HTTP surface\n",
+            day(2027, 1, 1),
+        );
+        assert_eq!(s.len(), 3);
+        assert!(s.matches("a1b2c3d4e5f60718", "x", "y"));
+        assert!(s.matches("z", "python.django.csrf-exempt", "y"));
+        assert!(s.matches("z", "x", "app/views.py"));
+        assert!(!s.matches("z", "x", "app/models.py"));
+    }
+
+    #[test]
+    fn a_line_without_expiry_parses_as_before() {
+        let s = Suppressions::parse_at("tests/**\nrule:a.b", day(2030, 1, 1));
+        assert!(s.matches("x", "other", "tests/a.py"));
+        assert!(s.matches("x", "a.b", "src/a.py"));
+        assert!(s.expired().is_empty());
     }
 
     #[test]

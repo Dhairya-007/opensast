@@ -921,3 +921,31 @@ dialog::backdrop { background: rgb(8 11 18 / 55%); }
 .dlg-body h2 { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
 .dlg-note { margin: 0; font-size: 12.5px; color: var(--ink-2); line-height: 1.5; }
 .dlg-note em { font-style: normal; font-weight: 600; color: var(--ink); }
+
+/* Accepting a finding: the pane's action row and the dialog that builds the
+   .opensast-ignore line. */
+.cp-actions {
+  display: flex; gap: 10px; align-items: center;
+  padding: 8px 13px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12px; color: var(--ink-3);
+}
+.btn-sm { padding: 3px 9px; font-size: 12px; }
+.fld select {
+  padding: 6px 9px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  width: 100%;
+}
+.accept-line {
+  margin: 0;
+  padding: 9px 11px;
+  background: var(--surface-2, var(--surface));
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  font: 400 12px/1.5 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-all;
+}

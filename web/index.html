@@ -190,6 +190,10 @@
             </div>
             <div class="cp-meta" id="cp-meta"></div>
             <div class="cp-detail" id="cp-detail"></div>
+            <div class="cp-actions">
+              <button type="button" class="btn-ghost btn-sm" id="btn-accept">Accept&hellip;</button>
+              <span class="cp-accepted" id="cp-accepted" hidden>Accepted in <code>.opensast-ignore</code></span>
+            </div>
             <div class="cp-code" id="cp-code">
               <div class="cp-file" id="cp-file"></div>
               <div class="code-scroll" id="code-scroll"><div class="code" id="code"></div></div>
@@ -258,6 +262,28 @@
       <button type="button" class="btn" id="btn-auth-go">Connect</button>
       <button type="button" class="btn-ghost" id="btn-auth-cancel">Cancel</button>
       <button type="button" class="btn-danger" id="btn-signout" hidden>Sign out</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="accept-dlg" aria-labelledby="accept-h">
+  <form method="dialog" class="dlg-body" id="accept-form">
+    <h2 id="accept-h">Accept this finding</h2>
+    <p class="dlg-note">Accepting risk is a change to the repository, reviewed like any other. Add this line to <em>.opensast-ignore</em> and commit it: the finding stays listed, marked accepted, and stops counting against the gate. OpenSAST does not write the file for you.</p>
+    <label class="fld"><span>Accept</span>
+      <select id="sel-accept-scope">
+        <option value="fingerprint">This finding only</option>
+        <option value="rule">Every finding from this rule</option>
+        <option value="path">Every finding in this file</option>
+      </select>
+    </label>
+    <label class="fld"><span>Why <em>&mdash; kept as a comment, for the reviewer</em></span><input type="text" id="in-accept-why" placeholder="Rotated and inert. TICKET-201." autocomplete="off"></label>
+    <label class="fld"><span>Expires <em>&mdash; it counts against the gate again after this day</em></span><input type="date" id="in-accept-expires"></label>
+    <pre class="accept-line" id="accept-line" aria-live="polite"></pre>
+    <div class="row-btns">
+      <button type="button" class="btn" id="btn-accept-copy">Copy line</button>
+      <button type="button" class="btn-ghost" id="btn-accept-close">Close</button>
+      <span class="dlg-note" id="accept-copied" hidden>Copied.</span>
     </div>
   </form>
 </dialog>
