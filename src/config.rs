@@ -53,6 +53,15 @@ pub struct Config {
     /// proprietary one alike.
     #[serde(default, skip_serializing_if = "LicensePolicy::is_empty")]
     pub licenses: LicensePolicy,
+    /// How many engines may run at once. One by default: on a laptop, seven
+    /// analyzers at once compete for disk and memory, and SonarQube alone wants
+    /// 2 GB. A CI runner with cores to spare is where to raise it.
+    #[serde(default = "default_jobs")]
+    pub jobs: usize,
+}
+
+fn default_jobs() -> usize {
+    1
 }
 
 /// License patterns are globs over SPDX ids, case-insensitive: `GPL-*`,
@@ -179,6 +188,7 @@ impl Default for Config {
             images: default_images(),
             exclude_paths: default_exclude_paths(),
             licenses: LicensePolicy::default(),
+            jobs: default_jobs(),
         }
     }
 }

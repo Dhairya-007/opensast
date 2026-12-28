@@ -27,6 +27,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`--markdown <file>`**, and `report --format markdown`: the verdict, the counts, engines that did not finish, the new findings (or the worst, when the gate counts everything) and the upgrades that fix them, for `$GITHUB_STEP_SUMMARY` or a PR comment. Text from the scanned repository is escaped so it cannot break the table, render HTML, add links or mention anyone.
 - `install.sh --version vX.Y.Z` installs a given release instead of the latest, and refuses anything that is not a plain release tag.
 
+- **`--jobs N`** (and `jobs` in the machine config) runs up to N engines at once. The default stays 1, because seven analyzers at once on a laptop compete for disk and memory; a CI runner with cores to spare is where to raise it. Engines start in the same order either way, each gets its own output directory, each logs its result the moment it finishes, and the merged result does not depend on which finished first. A panicking engine is a failed engine, never a missing one.
+
 ### Changed
 
 - `--fail-on` now changes only the thresholds: category limits and `new_only` from the policy still apply.

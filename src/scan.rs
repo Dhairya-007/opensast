@@ -47,6 +47,58 @@ pub struct ScanOutcome {
     pub new: Option<HashSet<String>>,
 }
 
+type Work<R> = std::pin::Pin<Box<dyn std::future::Future<Output = R> + Send>>;
+
+/// Runs `work` at most `jobs` at a time, starting each in the order given.
+///
+/// The permit is taken before a task is spawned, not inside it: inside, the
+/// order would be whichever task the runtime happened to poll first, and with
+/// one permit that is not the order engines have always run in. A task that
+/// panics comes back as its `JoinError`, never as a missing result.
+async fn bounded<R: Send + 'static>(
+    jobs: usize,
+    work: Vec<Work<R>>,
+) -> Result<Vec<Result<R, tokio::task::JoinError>>> {
+    let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(jobs.max(1)));
+    let mut set = tokio::task::JoinSet::new();
+    for w in work {
+        let permit = slots.clone().acquire_owned().await?;
+        set.spawn(async move {
+            let _permit = permit;
+            w.await
+        });
+    }
+    let mut out = vec![];
+    while let Some(r) = set.join_next().await {
+        out.push(r);
+    }
+    Ok(out)
+}
+
+/// One engine's outcome, logged the moment it finishes rather than when the
+/// last engine does.
+async fn report_engine<F, Fut>(say: &F, id: EngineId, r: &Result<Vec<Finding>>)
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    match r {
+        Ok(found) if id == EngineId::Sonar => {
+            say(format!("SonarQube reported {} issue(s)", found.len())).await
+        }
+        Ok(found) => {
+            say(format!(
+                "{} reported {} finding(s)",
+                id.as_str(),
+                found.len()
+            ))
+            .await
+        }
+        Err(e) if id == EngineId::Sonar => say(format!("SonarQube step failed: {e:#}")).await,
+        Err(e) => say(format!("{} failed: {e:#}", id.as_str())).await,
+    }
+}
+
 /// Decides a finished scan's status.
 ///
 /// An engine that fails is not the same as an engine that found nothing, and
@@ -181,27 +233,59 @@ pub async fn run(
     // means `opensast up` never ran, which is the documented way to use the
     // other engines in a throwaway CI runner. A token with no server behind it
     // is a broken installation, and fails the gate.
+    // Engines run as tasks behind a semaphore of `jobs` permits. The permit
+    // is taken here, before each task is spawned, so with one permit — the
+    // default — engines run one at a time in exactly the order they always
+    // ran in; taking it inside the task would leave the order to whichever
+    // task the runtime polled first. Each engine gets its own output
+    // directory, so two running at once cannot meet in a report or a cache.
+    let jobs = cfg.jobs.max(1);
+    if jobs > 1 {
+        log(&format!("running up to {jobs} engines at once")).await;
+    }
+    let shared = std::sync::Arc::new((cfg.clone(), source.clone(), survey.clone()));
+    let mut work: Vec<Work<(EngineId, Result<Vec<Finding>>)>> = vec![];
+    let task_log = |store: Store, id: String| {
+        move |msg: String| {
+            let store = store.clone();
+            let id = id.clone();
+            async move {
+                let _ = store.append_log(&id, &msg).await;
+                tracing::info!("{msg}");
+            }
+        }
+    };
+
+    // A SonarQube that was never provisioned is skipped, not failed: no token
+    // means `opensast up` never ran, which is the documented way to use the
+    // other engines in a throwaway CI runner. A token with no server behind it
+    // is a broken installation, and fails the gate. Spawned first: it is the
+    // slowest and the one most likely to need setup.
     let sonar_wanted = req.engines.contains(&EngineId::Sonar);
     if sonar_wanted && cfg.sonar_token.is_none() {
         log("skipping sonar (not set up: run `opensast up` to enable it)").await;
         skipped += 1;
     } else if sonar_wanted {
-        log("running SonarQube analysis").await;
-        match run_sonar(cfg, &req.project, &source, &out_dir, &survey).await {
-            Ok(found) => {
-                log(&format!("SonarQube reported {} issue(s)", found.len())).await;
-                all.extend(found);
-            }
-            Err(e) => {
-                log(&format!("SonarQube step failed: {e:#}")).await;
-                failures.push(format!("sonar: {e}"));
-            }
-        }
+        let shared = shared.clone();
+        let say = task_log(store.clone(), scan_id.to_string());
+        let project = req.project.clone();
+        let out = out_dir.join("sonar");
+        work.push(Box::pin(async move {
+            say("running SonarQube analysis".into()).await;
+            let (cfg, source, survey) = &*shared;
+            let r = run_sonar(cfg, &project, source, &out, survey).await;
+            report_engine(&say, EngineId::Sonar, &r).await;
+            (EngineId::Sonar, r)
+        }));
     }
 
-    for id in req.engines.iter().filter(|e| **e != EngineId::Sonar) {
-        let e = engines::engine(*id);
-        if !e.applies(&survey) {
+    for id in req
+        .engines
+        .iter()
+        .copied()
+        .filter(|e| *e != EngineId::Sonar)
+    {
+        if !engines::engine(id).applies(&survey) {
             log(&format!(
                 "skipping {} (nothing applicable in this tree)",
                 id.as_str()
@@ -210,33 +294,41 @@ pub async fn run(
             skipped += 1;
             continue;
         }
-        log(&format!("running {}", id.as_str())).await;
-        // A pathological file can hang an analyzer indefinitely; bound it so one
-        // engine cannot strand the whole scan.
-        let attempt = tokio::time::timeout(
-            ENGINE_TIMEOUT,
-            engines::run(e.as_ref(), cfg, &source, &out_dir, &survey),
-        )
-        .await
-        .unwrap_or_else(|_| {
-            Err(anyhow::anyhow!(
-                "timed out after {} minutes",
-                ENGINE_TIMEOUT.as_secs() / 60
-            ))
-        });
-        match attempt {
-            Ok((found, _)) => {
-                log(&format!(
-                    "{} reported {} finding(s)",
-                    id.as_str(),
-                    found.len()
+        let shared = shared.clone();
+        let say = task_log(store.clone(), scan_id.to_string());
+        let out = out_dir.join(id.as_str());
+        work.push(Box::pin(async move {
+            say(format!("running {}", id.as_str())).await;
+            let (cfg, source, survey) = &*shared;
+            let e = engines::engine(id);
+            // A pathological file can hang an analyzer indefinitely; bound it
+            // so one engine cannot strand the whole scan.
+            let r = tokio::time::timeout(
+                ENGINE_TIMEOUT,
+                engines::run(e.as_ref(), cfg, source, &out, survey),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "timed out after {} minutes",
+                    ENGINE_TIMEOUT.as_secs() / 60
                 ))
-                .await;
-                all.extend(found);
-            }
-            Err(err) => {
-                log(&format!("{} failed: {err:#}", id.as_str())).await;
-                failures.push(format!("{}: {err}", id.as_str()));
+            })
+            .map(|(found, _)| found);
+            report_engine(&say, id, &r).await;
+            (id, r)
+        }));
+    }
+
+    // Each task logged its own result as it finished; this only collects.
+    for joined in bounded(jobs, work).await? {
+        match joined {
+            Ok((_, Ok(found))) => all.extend(found),
+            Ok((id, Err(err))) => failures.push(format!("{}: {err}", id.as_str())),
+            // A panicking engine is a failed engine, never a silent zero.
+            Err(join) => {
+                log(&format!("an engine task did not finish: {join}")).await;
+                failures.push(format!("engine task: {join}"));
             }
         }
     }
@@ -773,6 +865,64 @@ mod tests {
         x.rule_id = rule.into();
         x.fingerprint = format!("{rule}-{line}");
         x
+    }
+
+    fn timed(
+        i: usize,
+        started: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        live: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        peak: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Work<usize> {
+        use std::sync::atomic::Ordering::SeqCst;
+        Box::pin(async move {
+            started.lock().unwrap().push(i);
+            let now = live.fetch_add(1, SeqCst) + 1;
+            peak.fetch_max(now, SeqCst);
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            live.fetch_sub(1, SeqCst);
+            i
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_job_runs_engines_one_at_a_time_in_order() {
+        use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+        let started = Arc::new(Mutex::new(vec![]));
+        let (live, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let work = (0..6)
+            .map(|i| timed(i, started.clone(), live.clone(), peak.clone()))
+            .collect();
+        let out = bounded(1, work).await.unwrap();
+        assert_eq!(out.len(), 6);
+        assert_eq!(*started.lock().unwrap(), vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn more_jobs_overlap_engines_up_to_the_limit() {
+        use std::sync::{atomic::AtomicUsize, Arc, Mutex};
+        let started = Arc::new(Mutex::new(vec![]));
+        let (live, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let work = (0..9)
+            .map(|i| timed(i, started.clone(), live.clone(), peak.clone()))
+            .collect();
+        let mut out: Vec<usize> = bounded(3, work)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.unwrap())
+            .collect();
+        out.sort();
+        assert_eq!(out, (0..9).collect::<Vec<_>>());
+        assert_eq!(peak.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_engine_is_reported_not_lost() {
+        let work: Vec<Work<u8>> = vec![Box::pin(async { 1 }), Box::pin(async { panic!("boom") })];
+        let out = bounded(2, work).await.unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.iter().filter(|r| r.is_err()).count(), 1);
     }
 
     #[test]
