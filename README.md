@@ -81,7 +81,9 @@ The filters above the list are the ones you actually reach for: free text over r
 
 ![The overview: critical, high and total counts, findings per scan over time, and projects ranked by risk](docs/img/dashboard-overview.png)
 
-Light, dark and system themes. The dashboard is served from the binary, binds to loopback, and makes no outbound requests.
+Light, dark and system themes, from a phone to a wide monitor. The dashboard is served from the binary and binds to loopback. The one thing it loads from elsewhere is highlight.js, pinned by its hash: no web fonts, no analytics, nothing else that could see the code it shows.
+
+Keyboard: `j` and `k` move between findings, `/` searches, `Esc` closes the code pane. **Copy link** on a finding gives a URL that opens the dashboard on it.
 
 ### Which engines you have
 

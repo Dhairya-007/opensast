@@ -234,6 +234,13 @@ const sv = (tag, attrs = {}) => {
 };
 const sevColor = (k) => `var(--c-${k})`;
 
+/** How many gridline steps divide `max` into whole numbers: 15 splits in
+ * three (5, 10, 15), not four (3.75, 7.5, …). */
+function tickSteps(max) {
+  for (const n of [4, 5, 3, 2]) if (Number.isInteger(max / n)) return n;
+  return 1;
+}
+
 /** Nice round upper bound, so gridlines land on readable numbers. */
 function niceMax(v) {
   if (v <= 5) return 5;
@@ -279,201 +286,259 @@ function tipTable(title, rows, footer) {
   return box;
 }
 
+/** Observers for charts drawn at their container's width, so a redraw on
+ * resize never leaves the previous one running. */
+const chartObservers = new WeakMap();
+
 /**
- * Stacked bars, one per scan. Discrete runs, not a continuous series, so bars
- * rather than a line: there is nothing meaningful between two scans.
+ * Draws `paint(width)` into `host` at the host's real width, and again when
+ * that width changes. Drawing to a fixed viewBox and scaling it made the axis
+ * text grow and shrink with the window.
  */
-function stackedScanChart(host, scans, onPick) {
+function responsiveChart(host, paint) {
+  chartObservers.get(host)?.disconnect();
   host.replaceChildren();
-  if (!scans.length) {
-    host.append(el('p', 'chart-empty', 'No completed scans yet.'));
-    return;
-  }
-
-  const W = 760, H = 230;
-  const pad = { t: 16, r: 14, b: 34, l: 42 };
-  const plotW = W - pad.l - pad.r;
-  const plotH = H - pad.t - pad.b;
-  const max = niceMax(Math.max(1, ...scans.map((s) => totalOf(s.counts))));
-  const band = plotW / scans.length;
-  const barW = Math.max(7, Math.min(42, band * 0.62));
-
-  const svg = sv('svg', {
-    class: 'chart', viewBox: `0 0 ${W} ${H}`,
-    preserveAspectRatio: 'xMidYMid meet', role: 'img',
-    'aria-label': `Findings by severity across ${scans.length} scans`,
-  });
-
-  // Recessive grid, labelled so every line names a value the chart reaches.
-  for (let i = 0; i <= 4; i++) {
-    const v = (max / 4) * i;
-    const y = pad.t + plotH - (v / max) * plotH;
-    svg.append(sv('line', { class: 'grid-line', x1: pad.l, x2: W - pad.r, y1: y, y2: y }));
-    const t = sv('text', { class: 'axis-text', x: pad.l - 8, y: y + 3.5, 'text-anchor': 'end' });
-    t.textContent = String(Math.round(v));
-    svg.append(t);
-  }
-
-  scans.forEach((s, i) => {
-    const x = pad.l + band * i + (band - barW) / 2;
-    const total = totalOf(s.counts);
-    let y = pad.t + plotH;
-
-    // Drawn least-severe first so critical sits on top, where it is read.
-    for (const k of ['info', 'low', 'medium', 'high', 'critical']) {
-      const n = s.counts[k] || 0;
-      if (!n) continue;
-      const h = (n / max) * plotH;
-      // A 2px gap on the surface colour separates segments without a border.
-      const drawH = Math.max(1.5, h - 2);
-      y -= h;
-      svg.append(sv('rect', {
-        x, y: y + (h - drawH), width: barW, height: drawH,
-        rx: 2, fill: sevColor(k),
-      }));
-    }
-
-    if (total) {
-      const t = sv('text', {
-        class: 'bar-total', x: x + barW / 2,
-        y: y - 5, 'text-anchor': 'middle',
-      });
-      t.textContent = String(total);
-      svg.append(t);
-    }
-
-    const label = sv('text', {
-      class: 'axis-text', x: x + barW / 2,
-      y: H - pad.b + 14, 'text-anchor': 'middle',
-    });
-    label.textContent = shortDate(s.started_at);
-    svg.append(label);
-
-    // Hit target is the whole band, which is bigger than the bar.
-    const hit = sv('rect', {
-      class: 'bar-hit', x: pad.l + band * i, y: pad.t,
-      width: band, height: plotH, tabindex: 0,
-      role: 'button', 'aria-label': `${s.project}, ${total} findings`,
-    });
-    const outline = sv('rect', {
-      class: 'bar-outline', x: x - 2, y: pad.t, width: barW + 4, height: plotH, rx: 3,
-    });
-    const rows = ['critical', 'high', 'medium', 'low', 'info']
-      .filter((k) => s.counts[k])
-      .map((k) => [k, s.counts[k], sevColor(k)]);
-    const show = (ev) => showTip(
-      tipTable(`${s.project} · ${shortDate(s.started_at)}`,
-        rows.length ? rows : [['no findings', 0, null]],
-        s.status === 'error' ? 'Scan did not finish' : null),
-      ev);
-    hit.addEventListener('mousemove', show);
-    hit.addEventListener('mouseleave', hideTip);
-    hit.addEventListener('focus', (e) => show({ clientX: 0, clientY: 0, ...e }));
-    hit.addEventListener('blur', hideTip);
-    if (onPick) {
-      hit.addEventListener('click', () => { hideTip(); onPick(s); });
-      hit.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); hideTip(); onPick(s); }
-      });
-    }
-    svg.append(hit, outline);
-  });
-
-  host.append(svg);
-
-  const legend = el('div', 'legend');
-  for (const k of ['critical', 'high', 'medium', 'low', 'info']) {
-    const sp = el('span');
-    const i = document.createElement('i');
-    i.style.background = sevColor(k);
-    sp.append(i, document.createTextNode(k));
-    legend.append(sp);
-  }
-  host.append(legend);
+  const box = el('div', 'chart-host');
+  host.append(box);
+  let last = 0;
+  const draw = () => {
+    const w = Math.round(box.clientWidth || 720);
+    if (Math.abs(w - last) < 2) return;
+    last = w;
+    box.replaceChildren(paint(w));
+  };
+  draw();
+  const ro = new ResizeObserver(draw);
+  ro.observe(box);
+  chartObservers.set(host, ro);
 }
 
-/**
- * Introduced versus resolved between consecutive scans, as a diverging bar on
- * a shared baseline: new above, fixed below.
- */
-function deltaChart(host, points) {
-  host.replaceChildren();
-  if (points.length < 1) {
-    host.append(el('p', 'chart-empty',
-      'Two scans of this project are needed before anything can be compared.'));
-    return;
-  }
+/** A column with a rounded data-end and a square baseline. */
+function columnPath(x, y, w, h, r, up = true) {
+  const rr = Math.min(r, w / 2, h);
+  if (h <= 0) return '';
+  return up
+    ? `M${x},${y + h}V${y + rr}Q${x},${y} ${x + rr},${y}H${x + w - rr}Q${x + w},${y} ${x + w},${y + rr}V${y + h}Z`
+    : `M${x},${y}V${y + h - rr}Q${x},${y + h} ${x + rr},${y + h}H${x + w - rr}Q${x + w},${y + h} ${x + w},${y + h - rr}V${y}Z`;
+}
 
-  const W = 760, H = 190;
-  const pad = { t: 18, r: 14, b: 30, l: 42 };
-  const plotW = W - pad.l - pad.r;
-  const plotH = H - pad.t - pad.b;
-  const max = niceMax(Math.max(1, ...points.map((p) => Math.max(p.added, p.fixed))));
-  const mid = pad.t + plotH / 2;
-  const half = plotH / 2;
-  const band = plotW / points.length;
-  const barW = Math.max(6, Math.min(26, band * 0.3));
-
-  const svg = sv('svg', {
-    class: 'chart', viewBox: `0 0 ${W} ${H}`,
-    preserveAspectRatio: 'xMidYMid meet', role: 'img',
-    'aria-label': 'Findings introduced and resolved between consecutive scans',
-  });
-
-  svg.append(sv('line', { class: 'grid-line', x1: pad.l, x2: W - pad.r, y1: mid, y2: mid }));
-  for (const [label, y] of [[max, pad.t], [max, pad.t + plotH]]) {
-    const t = sv('text', { class: 'axis-text', x: pad.l - 8, y: y + 3.5, 'text-anchor': 'end' });
-    t.textContent = String(label);
-    svg.append(t);
-  }
-
-  points.forEach((p, i) => {
-    const cx = pad.l + band * i + band / 2;
-    const ah = (p.added / max) * half;
-    const fh = (p.fixed / max) * half;
-
-    if (p.added) {
-      svg.append(sv('rect', {
-        x: cx - barW - 1, y: mid - ah, width: barW,
-        height: Math.max(1.5, ah - 1), rx: 2, fill: 'var(--c-high)',
-      }));
-    }
-    if (p.fixed) {
-      svg.append(sv('rect', {
-        x: cx + 1, y: mid + 1, width: barW,
-        height: Math.max(1.5, fh - 1), rx: 2, fill: 'var(--ok)',
-      }));
-    }
-
-    const label = sv('text', {
-      class: 'axis-text', x: cx, y: H - pad.b + 16, 'text-anchor': 'middle',
-    });
-    label.textContent = shortDate(p.at);
-    svg.append(label);
-
-    const hit = sv('rect', {
-      class: 'bar-hit', x: pad.l + band * i, y: pad.t, width: band, height: plotH,
-    });
-    hit.addEventListener('mousemove', (ev) => showTip(
-      tipTable(shortDate(p.at), [
-        ['introduced', p.added, 'var(--c-high)'],
-        ['resolved', p.fixed, 'var(--ok)'],
-      ]), ev));
-    hit.addEventListener('mouseleave', hideTip);
-    svg.append(hit);
-  });
-
-  host.append(svg);
-
+/** The legend under a chart: a swatch shaped like the mark, then the name. */
+function chartLegend(items) {
   const legend = el('div', 'legend');
-  for (const [label, color] of [['introduced', 'var(--c-high)'], ['resolved', 'var(--ok)']]) {
+  for (const [label, color] of items) {
     const sp = el('span');
     const i = document.createElement('i');
     i.style.background = color;
     sp.append(i, document.createTextNode(label));
     legend.append(sp);
   }
-  host.append(legend);
+  return legend;
+}
+
+/** The table twin every chart carries: the same values without hovering. */
+function chartTable(headers, rows) {
+  const d = el('details', 'chart-table');
+  d.append(el('summary', null, 'Show as a table'));
+  const wrap = el('div', 'tbl-wrap');
+  const t = el('table', 'tbl');
+  const head = document.createElement('thead');
+  head.append(trow(headers, true));
+  const body = document.createElement('tbody');
+  for (const r of rows) {
+    const tr = trow(r);
+    for (let i = 1; i < r.length; i++) if (typeof r[i] === 'number') tr.cells[i].className = 'num';
+    body.append(tr);
+  }
+  t.append(head, body);
+  wrap.append(t);
+  d.append(wrap);
+  alignHeads(t);
+  return d;
+}
+
+/** X labels that would collide are thinned to every nth, keeping the last. */
+function labelStep(band, minGap = 56) {
+  return Math.max(1, Math.ceil(minGap / band));
+}
+
+/**
+ * Stacked columns, one per scan. Discrete runs, not a continuous series, so
+ * columns rather than a line: there is nothing meaningful between two scans.
+ */
+function stackedScanChart(host, scans, onPick) {
+  if (!scans.length) {
+    chartObservers.get(host)?.disconnect();
+    host.replaceChildren(el('p', 'chart-empty', 'No completed scans yet.'));
+    return;
+  }
+  const order = ['info', 'low', 'medium', 'high', 'critical'];
+  const totals = scans.map((s) => totalOf(s.counts));
+  const peak = totals.indexOf(Math.max(...totals));
+
+  responsiveChart(host, (W) => {
+    const H = 248;
+    const pad = { t: 22, r: 12, b: 30, l: 40 };
+    const plotW = W - pad.l - pad.r;
+    const plotH = H - pad.t - pad.b;
+    const max = niceMax(Math.max(1, ...totals));
+    const band = plotW / scans.length;
+    // Thin marks: never wider than 24 px, and never the whole slot.
+    const barW = Math.max(6, Math.min(24, band * 0.56));
+    const step = labelStep(band);
+
+    const svg = sv('svg', {
+      class: 'chart', width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img',
+      'aria-label': `Findings by severity across ${scans.length} scans`,
+    });
+
+    const steps = tickSteps(max);
+    for (let i = 0; i <= steps; i++) {
+      const v = (max / steps) * i;
+      const y = Math.round(pad.t + plotH - (v / max) * plotH) + 0.5;
+      svg.append(sv('line', { class: i ? 'grid-line' : 'base-line', x1: pad.l, x2: W - pad.r, y1: y, y2: y }));
+      const t = sv('text', { class: 'axis-text', x: pad.l - 10, y: y + 4, 'text-anchor': 'end' });
+      t.textContent = Number.isInteger(v) ? String(v) : v.toFixed(1);
+      svg.append(t);
+    }
+
+    scans.forEach((s, i) => {
+      const x = pad.l + band * i + (band - barW) / 2;
+      const total = totals[i];
+      let y = pad.t + plotH;
+      const present = order.filter((k) => s.counts[k]);
+      present.forEach((k, j) => {
+        const h = (s.counts[k] / max) * plotH;
+        y -= h;
+        const top = j === present.length - 1;
+        // A 2 px surface gap above every segment but the top one separates
+        // them without a border; only the top segment gets the rounded end.
+        const drawH = Math.max(1, top ? h : h - 2);
+        const drawY = top ? y : y + 2;
+        svg.append(sv('path', { d: columnPath(x, drawY, barW, drawH, top ? 4 : 0), fill: sevColor(k) }));
+      });
+
+      // Label selectively: the latest scan and the worst one, nothing else.
+      if (total && (i === scans.length - 1 || i === peak)) {
+        const t = sv('text', { class: 'bar-total', x: x + barW / 2, y: y - 7, 'text-anchor': 'middle' });
+        t.textContent = String(total);
+        svg.append(t);
+      }
+      if ((scans.length - 1 - i) % step === 0) {
+        const label = sv('text', { class: 'axis-text', x: x + barW / 2, y: H - pad.b + 19, 'text-anchor': 'middle' });
+        label.textContent = shortDate(s.started_at);
+        svg.append(label);
+      }
+
+      // The hit target is the whole band, bigger than the bar.
+      const hit = sv('rect', {
+        class: 'bar-hit', x: pad.l + band * i, y: pad.t, width: band, height: plotH,
+        tabindex: 0, role: 'button', 'aria-label': `${s.project}, ${shortDate(s.started_at)}: ${total} findings`,
+      });
+      const lift = sv('rect', { class: 'bar-outline', x: pad.l + band * i + 1, y: pad.t, width: band - 2, height: plotH, rx: 4 });
+      const rows = ['critical', 'high', 'medium', 'low', 'info']
+        .filter((k) => s.counts[k])
+        .map((k) => [k, s.counts[k], sevColor(k)]);
+      const show = (ev) => showTip(
+        tipTable(`${s.project} · ${shortDate(s.started_at)}`,
+          rows.length ? rows : [['no findings', 0, null]],
+          s.status === 'error' ? 'Scan did not finish' : null),
+        ev);
+      hit.addEventListener('mousemove', show);
+      hit.addEventListener('mouseleave', hideTip);
+      hit.addEventListener('focus', () => {
+        const r = hit.getBoundingClientRect();
+        show({ clientX: r.right, clientY: r.top + r.height / 2 });
+      });
+      hit.addEventListener('blur', hideTip);
+      if (onPick) {
+        hit.addEventListener('click', () => { hideTip(); onPick(s); });
+        hit.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); hideTip(); onPick(s); }
+        });
+      }
+      svg.append(hit, lift);
+    });
+    return svg;
+  });
+
+  host.append(chartLegend(['critical', 'high', 'medium', 'low', 'info'].map((k) => [k, sevColor(k)])));
+  host.append(chartTable(
+    ['Scan', 'Project', 'Critical', 'High', 'Medium', 'Low', 'Info', 'Total'],
+    [...scans].reverse().map((s) => [shortDate(s.started_at), s.project,
+      s.counts.critical || 0, s.counts.high || 0, s.counts.medium || 0,
+      s.counts.low || 0, s.counts.info || 0, totalOf(s.counts)]),
+  ));
+}
+
+/**
+ * Introduced versus resolved between consecutive scans, as a diverging
+ * column on a shared baseline: new above, fixed below.
+ */
+function deltaChart(host, points) {
+  if (points.length < 1) {
+    chartObservers.get(host)?.disconnect();
+    host.replaceChildren(el('p', 'chart-empty',
+      'Two scans of this project are needed before anything can be compared.'));
+    return;
+  }
+  responsiveChart(host, (W) => {
+    const H = 210;
+    const pad = { t: 18, r: 12, b: 30, l: 40 };
+    const plotW = W - pad.l - pad.r;
+    const plotH = H - pad.t - pad.b;
+    const max = niceMax(Math.max(1, ...points.map((p) => Math.max(p.added, p.fixed))));
+    const mid = Math.round(pad.t + plotH / 2) + 0.5;
+    const half = plotH / 2;
+    const band = plotW / points.length;
+    const barW = Math.max(5, Math.min(24, band * 0.28));
+    const step = labelStep(band);
+
+    const svg = sv('svg', {
+      class: 'chart', width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img',
+      'aria-label': 'Findings introduced and resolved between consecutive scans',
+    });
+    svg.append(sv('line', { class: 'base-line', x1: pad.l, x2: W - pad.r, y1: mid, y2: mid }));
+    for (const [label, y] of [[`+${max}`, pad.t], [`−${max}`, pad.t + plotH]]) {
+      svg.append(sv('line', { class: 'grid-line', x1: pad.l, x2: W - pad.r, y1: y + 0.5, y2: y + 0.5 }));
+      const t = sv('text', { class: 'axis-text', x: pad.l - 10, y: y + 4, 'text-anchor': 'end' });
+      t.textContent = label;
+      svg.append(t);
+    }
+
+    points.forEach((p, i) => {
+      const cx = pad.l + band * i + band / 2;
+      const ah = (p.added / max) * half;
+      const fh = (p.fixed / max) * half;
+      if (p.added) svg.append(sv('path', { d: columnPath(cx - barW - 1, mid - ah, barW, Math.max(1, ah - 1), 4, true), fill: 'var(--c-high)' }));
+      if (p.fixed) svg.append(sv('path', { d: columnPath(cx + 1, mid + 1, barW, Math.max(1, fh - 1), 4, false), fill: 'var(--ok)' }));
+      if ((points.length - 1 - i) % step === 0) {
+        const label = sv('text', { class: 'axis-text', x: cx, y: H - pad.b + 19, 'text-anchor': 'middle' });
+        label.textContent = shortDate(p.at);
+        svg.append(label);
+      }
+      const hit = sv('rect', {
+        class: 'bar-hit', x: pad.l + band * i, y: pad.t, width: band, height: plotH,
+        tabindex: 0, 'aria-label': `${shortDate(p.at)}: ${p.added} introduced, ${p.fixed} resolved`,
+      });
+      const lift = sv('rect', { class: 'bar-outline', x: pad.l + band * i + 1, y: pad.t, width: band - 2, height: plotH, rx: 4 });
+      const show = (ev) => showTip(tipTable(shortDate(p.at), [
+        ['introduced', p.added, 'var(--c-high)'],
+        ['resolved', p.fixed, 'var(--ok)'],
+      ]), ev);
+      hit.addEventListener('mousemove', show);
+      hit.addEventListener('mouseleave', hideTip);
+      hit.addEventListener('focus', () => {
+        const r = hit.getBoundingClientRect();
+        show({ clientX: r.right, clientY: r.top + r.height / 2 });
+      });
+      hit.addEventListener('blur', hideTip);
+      svg.append(hit, lift);
+    });
+    return svg;
+  });
+  host.append(chartLegend([['introduced', 'var(--c-high)'], ['resolved', 'var(--ok)']]));
+  host.append(chartTable(['Scan', 'Introduced', 'Resolved'],
+    [...points].reverse().map((p) => [shortDate(p.at), p.added, p.fixed])));
 }
 
 function shortDate(iso) {
@@ -514,8 +579,12 @@ function showPage(name) {
     const node = $(`page-${v}`);
     if (node) node.hidden = v !== name;
   }
-  for (const item of document.querySelectorAll('.rail-item[data-view]')) {
-    item.classList.toggle('is-on', item.dataset.view === name);
+  // A project page belongs under Projects in the nav.
+  const section = name === 'project' ? 'projects' : name;
+  for (const item of document.querySelectorAll('.nav-item[data-view]')) {
+    item.classList.toggle('is-on', item.dataset.view === section);
+    if (item.dataset.view === section) item.setAttribute('aria-current', 'page');
+    else item.removeAttribute('aria-current');
   }
   hideTip();
 }
@@ -551,79 +620,142 @@ window.addEventListener('hashchange', route);
 // -------------------------------------------------------------- overview --
 
 function renderOverview() {
-  const scans = state.scans.filter((s) => s.status === 'passed' || s.status === 'failed');
-  const latestByProject = new Map();
-  for (const s of state.scans) {
-    if (s.status !== 'passed' && s.status !== 'failed') continue;
-    if (!latestByProject.has(s.project)) latestByProject.set(s.project, s);
+  const done = state.scans.filter((s) => s.status === 'passed' || s.status === 'failed');
+  // Newest first from the API: the first scan of a project is its latest,
+  // the second its previous, which is what each change is measured against.
+  const latestBy = new Map();
+  const prevBy = new Map();
+  for (const s of done) {
+    if (!latestBy.has(s.project)) latestBy.set(s.project, s);
+    else if (!prevBy.has(s.project)) prevBy.set(s.project, s);
   }
-  const latest = [...latestByProject.values()];
+  const latest = [...latestBy.values()];
+  const sum = (list, k) => list.reduce((n, s) => n + (k ? s.counts[k] || 0 : totalOf(s.counts)), 0);
+  const withPrev = latest.filter((s) => prevBy.has(s.project));
+  const change = (k) => withPrev.length
+    ? sum(withPrev, k) - sum(withPrev.map((s) => prevBy.get(s.project)), k)
+    : null;
 
-  const sum = (k) => latest.reduce((n, s) => n + (s.counts[k] || 0), 0);
-  const crit = sum('critical');
-  const high = sum('high');
-  const all = latest.reduce((n, s) => n + totalOf(s.counts), 0);
-
-  $('ov-lede').textContent = latest.length
-    ? `Current state across ${latest.length} project${latest.length === 1 ? '' : 's'}, from the most recent scan of each.`
-    : 'No completed scans yet.';
+  const crit = sum(latest, 'critical');
+  const n = latest.length;
+  const hero = $('ov-hero-num').parentElement;
+  hero.classList.toggle('is-bad', crit > 0);
+  hero.classList.toggle('is-good', n > 0 && crit === 0);
+  $('ov-hero-num').textContent = String(crit);
+  $('ov-hero-title').textContent = crit
+    ? `open critical finding${crit === 1 ? '' : 's'} across ${n} project${n === 1 ? '' : 's'}`
+    : n ? `No open critical findings across ${n} project${n === 1 ? '' : 's'}` : 'No completed scans yet';
+  const failing = latest.filter((s) => s.status === 'failed').length;
+  $('ov-lede').textContent = n
+    ? `${sum(latest)} findings in all, from the latest scan of each project. ` +
+      (failing ? `${failing} of ${n} fail${failing === 1 ? 's' : ''} the quality gate.` : 'Every project passes its quality gate.')
+    : 'Scan a codebase to see where it stands.';
 
   const tiles = $('ov-tiles');
   tiles.replaceChildren();
-  const tile = (num, label, sub, cls) => {
+  // Up is bad for every count here: a delta is coloured by that, not by sign.
+  const tile = (label, num, delta, sub, cls) => {
     const t = el('div', `tile${cls ? ' ' + cls : ''}`);
-    t.append(el('div', 't-num', num), el('div', 't-lab', label));
-    if (sub) t.append(el('div', 't-sub', sub));
+    t.append(el('div', 't-lab', label), el('div', 't-num', num));
+    if (delta === null || delta === undefined) {
+      if (sub) t.append(el('div', 't-sub', sub));
+    } else {
+      const d = el('div', `t-delta ${delta > 0 ? 'up-bad' : delta < 0 ? 'down-good' : 'flat'}`,
+        delta > 0 ? `+${delta} vs previous scan` : delta < 0 ? `\u2212${-delta} vs previous scan` : 'No change vs previous scan');
+      t.append(d);
+    }
     return t;
   };
+  const high = sum(latest, 'high');
   tiles.append(
-    tile(crit, 'Critical', 'across all projects', crit ? 'crit' : 'good'),
-    tile(high, 'High', 'across all projects', high ? '' : 'muted'),
-    tile(all, 'Total findings', `${latest.length} project${latest.length === 1 ? '' : 's'}`),
-    tile(scans.length, 'Scans run', 'all time', 'muted'),
+    tile('High', high, change('high'), 'across all projects', high ? '' : 'muted'),
+    tile('All findings', sum(latest), change(null), `${n} project${n === 1 ? '' : 's'}`),
+    tile('Failing the gate', `${failing} of ${n}`, null, failing ? 'projects, latest scans' : 'every project passes', failing ? 'crit' : (n ? 'good' : 'muted')),
+    tile('Scans run', done.length, null, done[0] ? `latest ${ago(done[0].started_at)}` : 'none yet', 'muted'),
   );
 
   // Oldest first: a trend reads left to right.
-  stackedScanChart($('ov-chart'), [...scans].reverse().slice(-24), (s) => go(`#/scan/${s.id}`));
+  stackedScanChart($('ov-chart'), [...done].reverse().slice(-24), (s) => go(`#/scan/${s.id}`));
 
-  const tbl = $('ov-table');
-  tbl.replaceChildren();
-  const head = document.createElement('thead');
-  head.append(trow(['Project', 'Critical', 'High', 'Medium', 'Total', 'Last scan'], true));
-  tbl.append(head);
-  const body = document.createElement('tbody');
+  const cards = $('ov-projects');
+  cards.replaceChildren();
   latest.sort((a, b) =>
     (b.counts.critical - a.counts.critical) ||
     (b.counts.high - a.counts.high) ||
     (totalOf(b.counts) - totalOf(a.counts)));
-  for (const s of latest) {
-    const tr = trow([
-      s.project,
-      s.counts.critical || '—',
-      s.counts.high || '—',
-      s.counts.medium || '—',
-      totalOf(s.counts),
-      ago(s.started_at),
-    ]);
-    tr.cells[0].className = 'name';
-    for (let i = 1; i <= 4; i++) tr.cells[i].className = 'num';
-    if (s.counts.critical) tr.cells[1].className = 'num pill-crit';
-    tr.cells[5].className = 'dim';
-    tr.addEventListener('click', () => go(`#/project/${encodeURIComponent(s.project)}`));
-    body.append(tr);
+  if (!latest.length) cards.append(nothing('No projects yet', 'Add a codebase to scan it.'));
+  for (const s of latest) cards.append(projectCard(s));
+}
+
+/** One project, as its latest scan left it. */
+function projectCard(s) {
+  const c = s.counts;
+  const a = el('a', 'pcard');
+  a.href = `#/project/${encodeURIComponent(s.project)}`;
+
+  const top = el('div', 'pc-top');
+  top.append(el('span', 'pc-name', s.project), gateBadge(s));
+  a.append(top);
+
+  const figs = el('div', 'pc-figs');
+  const fig = (num, label, cls) => {
+    const f = el('div', `pc-fig${cls ? ' ' + cls : ''}`);
+    f.append(el('b', null, num), el('span', null, label));
+    return f;
+  };
+  figs.append(
+    fig(c.critical || 0, 'critical', c.critical ? 'crit' : 'zero'),
+    fig(c.high || 0, 'high', c.high ? '' : 'zero'),
+    fig(totalOf(c), 'total', totalOf(c) ? '' : 'zero'),
+  );
+  a.append(figs, segBar(c));
+
+  const foot = el('div', 'pc-foot');
+  foot.append(el('span', null, `Scanned ${ago(s.started_at)}`),
+    el('span', null, `${s.engines.length} engine${s.engines.length === 1 ? '' : 's'}`));
+  a.append(foot);
+  return a;
+}
+
+/** The severity mix as a thin bar: no text on it, the figures carry it. */
+function segBar(c) {
+  const bar = el('div', 'segbar');
+  bar.setAttribute('role', 'img');
+  bar.setAttribute('aria-label', SEVS.map((k) => `${c[k] || 0} ${k}`).join(', '));
+  for (const k of SEVS) {
+    if (!c[k]) continue;
+    const seg = el('span');
+    seg.style.flex = String(c[k]);
+    seg.style.background = sevColor(k);
+    bar.append(seg);
   }
-  tbl.append(body);
-  alignHeads(tbl);
+  return bar;
+}
+
+/** The quality gate's verdict on a scan, as a badge. */
+function gateBadge(s) {
+  const running = s.status === 'running' || s.status === 'queued';
+  const b = el('span', 'gate');
+  if (running) { b.classList.add('run'); b.textContent = 'Scanning'; }
+  else if (s.status === 'passed') { b.classList.add('ok'); b.textContent = 'Gate passed'; }
+  else if (s.status === 'failed') { b.classList.add('bad'); b.textContent = s.message ? 'Gate failed \u2014 incomplete' : 'Gate failed'; }
+  else { b.classList.add('bad'); b.textContent = 'Did not finish'; }
+  return b;
 }
 
 /** Right-aligns a header over a column whose cells are numbers, so a count
- * sits under its label instead of across the column from it. */
+ * sits under its label instead of across the column from it, and labels
+ * every cell with its header for the stacked layout phones get. */
 function alignHeads(tbl) {
   const first = tbl.tBodies[0] && tbl.tBodies[0].rows[0];
   if (!first || !tbl.tHead) return;
-  [...tbl.tHead.rows[0].cells].forEach((th, i) => {
+  const heads = [...tbl.tHead.rows[0].cells];
+  heads.forEach((th, i) => {
     if (first.cells[i] && first.cells[i].classList.contains('num')) th.classList.add('num');
   });
+  for (const tr of tbl.tBodies[0].rows) {
+    [...tr.cells].forEach((td, i) => { td.dataset.l = heads[i] ? heads[i].textContent : ''; });
+  }
 }
 
 function trow(cells, isHead) {
@@ -831,6 +963,8 @@ async function openScan(id, keepPage) {
     state.scanId = id;
     state.logCursor = 0;
     state.selected = null;
+    state.wasRunning = false;
+    $('logbox').open = false;
     $('log').textContent = '';
     $('findings').dataset.sig = '';
     closeCode();
@@ -874,6 +1008,12 @@ async function refreshResult() {
 
   await pumpLog(id);
   $('logbox').hidden = !running && state.logCursor === 0;
+  // Open while the engines are working, so progress is visible; closed once
+  // the result is in, so the findings come first.
+  if (running) $('logbox').open = true;
+  else if (state.wasRunning) $('logbox').open = false;
+  state.wasRunning = running;
+  $('kbd-hint').hidden = $('toolbar').hidden || !state.findings.length;
   if (!running) {
     $('log-title').replaceChildren(document.createTextNode(
       s.status === 'error' ? 'Scan log — did not finish' : 'Scan log'));
@@ -889,6 +1029,12 @@ async function refreshResult() {
 }
 
 function renderVerdict(s, running) {
+  const gate = $('p-gate');
+  const badge = gateBadge(s);
+  gate.className = badge.className;
+  gate.textContent = badge.textContent;
+  gate.hidden = false;
+
   const v = $('verdict');
   v.hidden = false;
   const c = s.counts;
@@ -923,7 +1069,7 @@ function renderVerdict(s, running) {
     if (!c[k]) continue;
     const seg = el('span');
     seg.style.flex = String(c[k]);
-    seg.style.background = `var(--${k})`;
+    seg.style.background = sevColor(k);
     bar.append(seg);
   }
   bar.hidden = total === 0;
@@ -1186,13 +1332,18 @@ function renderFindings() {
       const rows = list.filter((f) => f.category === key);
       if (!rows.length) continue;
       const g = el('section', 'fgroup');
-      g.append(el('h3', null, `${label} · ${rows.length}`));
-      for (const f of rows) g.append(row(f));
+      const h = el('h3', null, label);
+      h.append(el('span', 'n', String(rows.length)));
+      const box = el('div', 'fbox');
+      for (const f of rows) box.append(row(f));
+      g.append(h, box);
       wrap.append(g);
     }
   } else {
     const g = el('section', 'fgroup');
-    for (const f of list) g.append(row(f));
+    const box = el('div', 'fbox');
+    for (const f of list) box.append(row(f));
+    g.append(box);
     wrap.append(g);
   }
 
@@ -1482,6 +1633,55 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('codepane').hidden && !document.querySelector('dialog[open]')) {
     closeCode();
   }
+});
+
+// ------------------------------------------------------- keyboard, copy --
+
+/** Moves the selection to the next (or previous) finding in the list. */
+function stepFinding(dir) {
+  const rows = [...document.querySelectorAll('#findings .finding')];
+  if (!rows.length) return;
+  const at = rows.findIndex((r) => r.dataset.fp === state.selected);
+  const next = rows[at < 0 ? 0 : Math.max(0, Math.min(rows.length - 1, at + dir))];
+  fire(select(next.dataset.fp), 'selecting a finding');
+  next.scrollIntoView({ block: 'nearest' });
+  next.querySelector('.f-row')?.focus({ preventScroll: true });
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  const t = e.target;
+  const typing = t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+  if (typing || document.querySelector('dialog[open]') || $('page-project').hidden) return;
+  if ($('tab-findings').hidden) return;
+  if (e.key === 'j') { e.preventDefault(); stepFinding(1); }
+  else if (e.key === 'k') { e.preventDefault(); stepFinding(-1); }
+  else if (e.key === '/') { e.preventDefault(); $('q').focus(); $('q').select(); }
+});
+
+/** Copies `text`, and says so on the button for a moment. */
+async function copyFrom(btn, text) {
+  const was = btn.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    btn.textContent = 'Copied';
+  } catch {
+    btn.textContent = 'Copy failed';
+  }
+  setTimeout(() => { btn.textContent = was; }, 1400);
+}
+
+$('btn-copy-path').addEventListener('click', () => {
+  const f = state.findings.find((x) => x.fingerprint === state.selected);
+  if (f) fire(copyFrom($('btn-copy-path'), f.line > 0 ? `${f.file}:${f.line}` : f.file), 'copying the path');
+});
+$('btn-copy-link').addEventListener('click', () => {
+  const f = state.findings.find((x) => x.fingerprint === state.selected);
+  if (!f) return;
+  // The link never carries the access token: whoever opens it signs in with
+  // their own link from `opensast serve`.
+  const url = `${location.origin}${location.pathname}#/scan/${encodeURIComponent(state.scanId)}/${encodeURIComponent(f.fingerprint)}`;
+  fire(copyFrom($('btn-copy-link'), url), 'copying the link');
 });
 
 // --------------------------------------------------------- accept finding --
