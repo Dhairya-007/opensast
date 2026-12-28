@@ -22,6 +22,15 @@ pub struct ScanRequest {
     /// Fingerprints already known, for a gate that counts only new findings.
     /// `None` means compare against earlier scans of the same project.
     pub baseline: Option<HashSet<String>>,
+    /// A built image to scan as well, e.g. `app:1.2`.
+    pub image: Option<ImageTarget>,
+}
+
+pub struct ImageTarget {
+    pub reference: String,
+    /// The Dockerfile that built it, relative to the scanned tree. `None`
+    /// means `Dockerfile` at the root, if there is one.
+    pub dockerfile: Option<PathBuf>,
 }
 
 /// What a finished scan produced: the merged findings, and every engine that
@@ -232,6 +241,54 @@ pub async fn run(
         }
     }
 
+    let mut ran_extra = 0usize;
+    if let Some(target) = &req.image {
+        ran_extra = 1;
+        log(&format!("scanning image {}", target.reference)).await;
+        let rel = target
+            .dockerfile
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("Dockerfile"));
+        let dockerfile = std::fs::read_to_string(source.join(&rel))
+            .ok()
+            .map(|text| crate::image::Dockerfile::parse(&rel.to_string_lossy(), &text));
+        match &dockerfile {
+            Some(d) => log(&format!("linking image findings to {}", d.path)).await,
+            None => log("no Dockerfile to link image findings to; they point at the image").await,
+        }
+        let attempt = tokio::time::timeout(
+            ENGINE_TIMEOUT,
+            crate::image::scan(
+                cfg,
+                &target.reference,
+                &out_dir.join("image"),
+                dockerfile.as_ref(),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "timed out after {} minutes",
+                ENGINE_TIMEOUT.as_secs() / 60
+            ))
+        });
+        match attempt {
+            Ok(found) => {
+                log(&format!(
+                    "image {} reported {} finding(s)",
+                    target.reference,
+                    found.len()
+                ))
+                .await;
+                all.extend(found);
+            }
+            Err(err) => {
+                log(&format!("image scan failed: {err:#}")).await;
+                failures.push(format!("image: {err}"));
+            }
+        }
+    }
+
     let licenses_seen = all
         .iter()
         .filter(|f| f.category == Category::License)
@@ -314,7 +371,7 @@ pub async fn run(
 
     // A scan where every engine failed is an error, not a clean bill of health;
     // one where any engine failed is incomplete, and cannot pass.
-    let ran = req.engines.len() - skipped;
+    let ran = req.engines.len() - skipped + ran_extra;
     let (baseline, new) = if cfg.gate.new_only {
         let known = match req.baseline {
             Some(b) => {

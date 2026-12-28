@@ -609,6 +609,7 @@ mod tests {
             path: dir.clone(),
             engines: vec![EngineId::Trivy],
             baseline: None,
+            image: None,
         });
         store.create_scan(&scan).await.unwrap();
         let mut f: Finding = serde_json::from_value(serde_json::json!({

@@ -21,6 +21,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **License policy.** A `[licenses]` table with `deny` and `allow` patterns — SPDX globs, or `category:forbidden` / `restricted` / `reciprocal` for Trivy's classification — turns on Trivy's license scanner. A denied license is a `critical` finding in a new `license` category, with its own `[gate.license]` limits and a dashboard filter; a permitted one is not reported at all. Nothing is checked without a policy, since no default fits an AGPL project and a proprietary one alike.
 - **Findings by OWASP Top 10 (2021).** `opensast report <id> --format owasp` prints a Markdown table, and the HTML report carries the same one. Findings are placed by their engine's OWASP tag, then by CWE through the official 2021 mapping, then by kind (a vulnerable dependency is A06). Findings that map nowhere are counted, so the table cannot be read as covering everything.
 
+- **Scan the built image: `opensast scan --image app:1.4`.** Trivy scans the image's OS and language packages, and each finding is linked back to the Dockerfile — to the `RUN` line that installs the package by name, or to the final `FROM` when nothing names it, with advice that it most likely came with the base image. `--dockerfile` names a non-default Dockerfile; `--image-only` skips the source engines. The image is exported with `docker save` on the host and only the tarball reaches the analyzer, never the Docker socket. Findings are identified by package and advisory, not tag, so a re-tag does not make them new; a failed image scan fails the gate like any other engine.
+
 ### Changed
 
 - `--fail-on` now changes only the thresholds: category limits and `new_only` from the policy still apply.

@@ -124,6 +124,43 @@ versions they know, accepted findings are left out, and the same version
 pinned in two lockfiles is one line. The scan summary points at the plan, the
 HTML report opens with it, and `--json` carries it as `upgrades`.
 
+### The image you ship, not just the source
+
+A source scan reads `requirements.txt`. It does not see the OS packages a base
+image brings, which is where most of an image's CVEs are. Point a scan at the
+built image as well:
+
+```bash
+opensast scan . --image payments-api:1.4        # source and image together
+opensast scan --image payments-api:1.4 --image-only
+```
+
+Each image finding is tied back to the Dockerfile wherever it can be. For
+example, scanning `python:3.8-alpine3.18` built from a Dockerfile that
+`pip install`s setuptools on line 7:
+
+```
+  high     trivy      setuptools 57.5.0 is affected by CVE-2022-40897
+           Dockerfile:7 (CVE-2022-40897)
+  medium   trivy      busybox-binsh 1.36.1-r5 is affected by CVE-2023-42363
+           Dockerfile:2 (CVE-2023-42363)
+```
+
+A package installed by name — `apk add`, `apt-get install`, `pip install`,
+`npm install` and the like — points at that `RUN` line. An OS package nothing
+names points at the final stage's `FROM`, and the advice says it most likely
+came with the base image. A language package nothing names stays a path inside
+the image. `--dockerfile` names the Dockerfile when it is not `Dockerfile` at
+the root. The fix plan, the gate and the reports treat these like any other
+dependency finding, and a re-tag does not make them new: identity is the
+package and the advisory, not `1.4`.
+
+The image is exported with `docker save` on the host, and Trivy is given only
+the tarball — it never sees the Docker socket, which would be root-equivalent.
+An image that is not local is pulled first. The reference is checked before it
+reaches docker, so `--image=-v/:/host` is refused rather than passed on as an
+option.
+
 ### Licenses your project cannot ship
 
 A dependency under a license the project cannot accept is as much a blocker as
@@ -708,6 +745,10 @@ Please read this before deploying it for a team.
 - **Repositories are mounted read-only** with `--cap-drop ALL` and
   `--security-opt no-new-privileges`, so a rule with a bad autofix cannot touch
   your working tree.
+- **Image scans never mount the Docker socket.** `--image` exports the image
+  with `docker save` on the host into the scan's scratch directory, and that
+  directory is all Trivy's container is given; the source tree is not mounted
+  for the image scan at all.
 - **Scanners run with `--network none`** except Semgrep (fetches rule packs),
   Trivy and OSV-Scanner (fetch vulnerability data) and the Sonar scanner (talks to the
   server).
