@@ -62,6 +62,9 @@ pub struct Config {
     /// `OPENSAST_TOKEN` overrides it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serve_token: Option<String>,
+    /// Set for a `scan --offline`: where the prepared data is. Never saved.
+    #[serde(skip)]
+    pub offline: Option<PathBuf>,
 }
 
 fn default_jobs() -> usize {
@@ -194,6 +197,7 @@ impl Default for Config {
             licenses: LicensePolicy::default(),
             jobs: default_jobs(),
             serve_token: None,
+            offline: None,
         }
     }
 }

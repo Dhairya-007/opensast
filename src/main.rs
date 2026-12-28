@@ -9,6 +9,7 @@ mod explain;
 mod fixes;
 mod image;
 mod model;
+mod offline;
 mod owasp;
 mod precommit;
 mod preflight;
@@ -185,6 +186,11 @@ enum Command {
         /// Scan only --image, not the source tree's engines.
         #[arg(long, requires = "image")]
         image_only: bool,
+        /// Scan with no network: every analyzer runs with `--network none`
+        /// against what `opensast offline prepare` fetched. Fails up front if
+        /// anything it needs is not prepared.
+        #[arg(long, env = "OPENSAST_OFFLINE")]
+        offline: bool,
         /// Run up to this many engines at once. Defaults to `jobs` in the
         /// config, which defaults to 1.
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
@@ -263,6 +269,11 @@ enum Command {
         #[arg(long)]
         semgrep: bool,
     },
+    /// Prepare for scanning without a network, or see what is prepared.
+    Offline {
+        #[command(subcommand)]
+        action: OfflineAction,
+    },
     /// Install or remove the git pre-commit hook.
     Hook {
         #[command(subcommand)]
@@ -278,6 +289,20 @@ enum Command {
     Pull,
     /// Check that everything OpenSAST depends on is working.
     Doctor,
+}
+
+#[derive(Subcommand)]
+enum OfflineAction {
+    /// Pull every analyzer image, cache the Semgrep rule packs, and download
+    /// Trivy's and OSV-Scanner's databases, while there is a network.
+    Prepare {
+        /// A repository to fetch OSV databases for. OSV keeps one database
+        /// per ecosystem and only downloads those it sees, so run this once
+        /// for each kind of repository you will scan offline.
+        path: Option<PathBuf>,
+    },
+    /// Show what is prepared, and how old it is.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -475,6 +500,7 @@ async fn real_main() -> Result<()> {
             image,
             dockerfile,
             image_only,
+            offline,
             jobs,
             json,
         } => {
@@ -516,6 +542,19 @@ async fn real_main() -> Result<()> {
             };
             if let Some(r) = &image {
                 image::validate_ref(r)?;
+            }
+            if offline {
+                let off = offline::dir(&dir);
+                let mut need = ids.clone();
+                // An image scan is a Trivy run, whatever the engine list says.
+                if image.is_some() && !need.contains(&EngineId::Trivy) {
+                    need.push(EngineId::Trivy);
+                }
+                offline::check(&cfg, &off, &need).await?;
+                if let Some(note) = offline::freshness_note(&off) {
+                    tracing::warn!("{note}");
+                }
+                cfg.offline = Some(off);
             }
 
             if !json {
@@ -790,6 +829,62 @@ async fn real_main() -> Result<()> {
             std::process::exit(1);
         }
 
+        Command::Offline { action } => match action {
+            OfflineAction::Prepare { path } => {
+                let tree = match &path {
+                    Some(p) => Some(
+                        p.canonicalize()
+                            .with_context(|| format!("cannot read {}", p.display()))?,
+                    ),
+                    None => None,
+                };
+                docker::daemon_ready().await?;
+                let m = offline::prepare(&cfg, &dir, tree.as_deref()).await?;
+                println!(
+                    "\nprepared for offline scanning in {}\n  Semgrep packs: {}\n  Trivy database: {}\n  OSV databases: {}",
+                    offline::dir(&dir).display(),
+                    m.semgrep_packs.join(", "),
+                    if m.trivy_db { "yes" } else { "no" },
+                    if m.osv_ecosystems.is_empty() {
+                        "none yet — pass a repository to fetch its ecosystems".to_string()
+                    } else {
+                        m.osv_ecosystems.join(", ")
+                    }
+                );
+                println!("\nscan with:  opensast scan <path> --offline");
+            }
+            OfflineAction::Status => {
+                let off = offline::dir(&dir);
+                match offline::Manifest::load(&off) {
+                    None => println!("nothing prepared — run `opensast offline prepare <repo>`"),
+                    Some(m) => {
+                        let age = m
+                            .age_days()
+                            .map(|d| format!("{d} day(s) ago"))
+                            .unwrap_or_else(|| "at an unknown time".into());
+                        println!("prepared {age} ({})", m.prepared_at);
+                        println!("  Semgrep packs:  {}", m.semgrep_packs.join(", "));
+                        println!(
+                            "  Trivy database: {}",
+                            if m.trivy_db { "yes" } else { "no" }
+                        );
+                        let eco = offline::osv_ecosystems(&off);
+                        println!(
+                            "  OSV databases:  {}",
+                            if eco.is_empty() {
+                                "none".into()
+                            } else {
+                                eco.join(", ")
+                            }
+                        );
+                        if let Some(note) = offline::freshness_note(&off) {
+                            println!("\n\x1b[33m{note}\x1b[0m");
+                        }
+                    }
+                }
+            }
+        },
+
         Command::Hook { action } => {
             match action {
                 HookAction::Install { repo, force } => {
@@ -952,6 +1047,7 @@ async fn real_main() -> Result<()> {
                 network: Some("bridge"),
                 env: vec![("TRIVY_CACHE_DIR".into(), "/out/.trivy-cache".into())],
                 secret_env: vec![],
+                mounts: vec![],
             })
             .await?;
             let body = std::fs::read_to_string(work.join(file));
