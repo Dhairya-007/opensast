@@ -673,10 +673,12 @@ function renderProjectsTable() {
 
 /// `passed` and `failed` are the quality gate's verdict, not the scan's. A
 /// column headed Status reading "failed" says the run broke, which is what
-/// `error` means and is a different thing entirely.
-function scanResult(status) {
+/// `error` means and is a different thing entirely. A failed gate carrying a
+/// message means an engine did not finish, and says so: the counts are short.
+function scanResult(s) {
+  const status = s.status;
   if (status === 'passed') return 'gate passed';
-  if (status === 'failed') return 'gate failed';
+  if (status === 'failed') return s.message ? 'gate failed — incomplete' : 'gate failed';
   if (status === 'error') return 'did not finish';
   return status;
 }
@@ -692,7 +694,7 @@ function renderScansTable() {
     const running = s.status === 'running' || s.status === 'queued';
     const tr = trow([
       s.project,
-      running ? 'running' : scanResult(s.status),
+      running ? 'running' : scanResult(s),
       s.counts.critical || '—',
       s.counts.high || '—',
       running ? '—' : totalOf(s.counts),
