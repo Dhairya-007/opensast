@@ -275,6 +275,8 @@ opensast scan . --sarif out.sarif            # write SARIF
 opensast scan . --html report.html           # write HTML
 opensast scan . --no-gate                    # report but always exit 0
 opensast scan . --fail-on high               # fail at high and above
+opensast scan . --new-only                   # count only what earlier scans had not seen
+opensast scan . --baseline main.json         # ...or what a given scan / --json / SARIF had not
 opensast scan . --json                       # machine-readable output
 ```
 
@@ -426,6 +428,60 @@ Flags still win: `--engines` and `--fail-on` override the file, which
 overrides the machine config. `[gate]` can be spelt out level by level instead
 of `fail_on`; a level left out does not fail the build.
 
+### A different bar for each kind of finding
+
+One threshold for everything is the wrong shape. A leaked credential should
+stop the build at any severity; a transitive dependency with a medium CVE
+usually should not. A `[gate.<category>]` table — `secret`, `dependency`,
+`misconfig` or `code` — judges that category on its own terms, and an empty
+one makes it advisory:
+
+```toml
+fail_on = "critical"        # everything not named below
+
+[gate.secret]
+fail_on = "low"             # any credential, at any severity
+
+[gate.dependency]
+critical = 3                # three critical CVEs before it blocks
+
+[gate.misconfig]            # reported, never fails the build
+```
+
+```
+quality gate failed: 1 low secret finding(s), limit is 0
+```
+
+### Fail only on what a change introduced
+
+On a codebase that already has findings, a gate that counts all of them fails
+every pull request until the backlog is gone, and gets switched off. With
+`new_only`, the gate counts only findings that were not there before:
+
+```toml
+new_only = true
+```
+
+"Before" is every earlier scan of the same project in the local database. A CI
+runner has no such history, so give it one with `--baseline`: a stored scan id,
+or the `--json` or SARIF output of a scan of the main branch, kept as an
+artifact:
+
+```bash
+opensast scan . --json --no-gate > main.json       # on main
+opensast scan . --baseline main.json               # on the pull request
+```
+
+```
+84 finding(s): 6 critical, 28 high, 40 medium, 10 low, 0 info
+2 of them new — the gate counts only these
+```
+
+`--baseline` implies `--new-only`. Every finding stays in the report and the
+dashboard; only the gate stops counting the backlog. With `new_only` and
+nothing to compare against, the scan says that every finding counts as new
+rather than passing quietly.
+
 Only policy is accepted. `images`, the SonarQube URLs and every credential are
 refused with an error, because a repository being scanned must not choose
 which containers run on the scanning machine or where its token is sent. An
@@ -510,7 +566,11 @@ Everything else is `.opensast/config.json`, created on first run. Override the l
   "sonar_network": "opensast_default",       // Compose network the scanner joins
   "sonar_types": ["VULNERABILITY", "BUG"],   // code smells excluded by default
   "engines": ["sonar", "semgrep", "gitleaks", "trivy", "osv", "checkov", "trufflehog"],
-  "gate": { "critical": 1, "high": 1, "medium": null, "low": null },
+  "gate": {
+    "critical": 1, "high": 1, "medium": null, "low": null,
+    "categories": { "secret": { "low": 1 } },  // optional, as in .opensast.toml
+    "new_only": false
+  },
   "semgrep_rules": ["p/security-audit", "p/secrets", "p/owasp-top-ten"],
   "images": {
     "sonar_scanner": "sonarsource/sonar-scanner-cli:11",

@@ -252,7 +252,8 @@ pub struct Counts {
 }
 
 impl Counts {
-    /// Suppressed findings are excluded: these counts feed the quality gate.
+    /// Suppressed findings are excluded, as they are from the gate.
+    #[cfg(test)]
     pub fn from_findings(findings: &[Finding]) -> Counts {
         let mut c = Counts::default();
         for f in findings.iter().filter(|f| !f.suppressed) {
@@ -270,24 +271,36 @@ impl Counts {
     pub fn total(&self) -> u32 {
         self.critical + self.high + self.medium + self.low + self.info
     }
+
+    pub fn add(&mut self, sev: Severity) {
+        match sev {
+            Severity::Critical => self.critical += 1,
+            Severity::High => self.high += 1,
+            Severity::Medium => self.medium += 1,
+            Severity::Low => self.low += 1,
+            Severity::Info => self.info += 1,
+        }
+    }
 }
 
-/// Build fails when any threshold is met or exceeded. `None` means "don't gate".
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-pub struct Gate {
+/// Thresholds at each severity: the build fails when one is met or exceeded.
+/// `None` means that level does not gate.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Limits {
+    #[serde(default)]
     pub critical: Option<u32>,
+    #[serde(default)]
     pub high: Option<u32>,
+    #[serde(default)]
     pub medium: Option<u32>,
     #[serde(default)]
     pub low: Option<u32>,
 }
 
-impl Gate {
-    /// A gate that fails on the first finding at `min` or worse. This is what
-    /// `--fail-on` builds.
-    pub fn fail_at_or_above(min: Severity) -> Gate {
+impl Limits {
+    pub fn fail_at_or_above(min: Severity) -> Limits {
         let on = |s: Severity| (s >= min).then_some(1);
-        Gate {
+        Limits {
             critical: on(Severity::Critical),
             high: on(Severity::High),
             medium: on(Severity::Medium),
@@ -295,24 +308,111 @@ impl Gate {
         }
     }
 
-    pub fn evaluate(&self, c: &Counts) -> Result<(), String> {
-        let checks = [
+    /// The first level these counts breach, worst first: `(level, actual, limit)`.
+    fn breach(&self, c: &Counts) -> Option<(&'static str, u32, u32)> {
+        [
             ("critical", self.critical, c.critical),
             ("high", self.high, c.high),
             ("medium", self.medium, c.medium),
             ("low", self.low, c.low),
-        ];
-        for (name, limit, actual) in checks {
-            if let Some(limit) = limit {
-                if actual >= limit && limit > 0 {
-                    return Err(format!(
-                        "quality gate failed: {actual} {name} finding(s), limit is {}",
-                        limit - 1
-                    ));
-                }
+        ]
+        .into_iter()
+        .find_map(|(name, limit, actual)| match limit {
+            Some(limit) if limit > 0 && actual >= limit => Some((name, actual, limit)),
+            _ => None,
+        })
+    }
+}
+
+/// Build fails when any threshold is met or exceeded. `None` means "don't gate".
+///
+/// The four top-level levels are the default for every finding. A category
+/// with its own entry in `categories` is judged by that entry instead, so
+/// secrets can fail on the first `low` while dependencies fail only on
+/// `critical`. With `new_only`, only findings the baseline does not already
+/// hold are counted: the backlog stays visible and stops failing every build.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Gate {
+    pub critical: Option<u32>,
+    pub high: Option<u32>,
+    pub medium: Option<u32>,
+    #[serde(default)]
+    pub low: Option<u32>,
+    /// Keyed by `Category::as_str`. An entry with no limits never fails.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub categories: std::collections::BTreeMap<String, Limits>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_only: bool,
+}
+
+impl Gate {
+    /// A gate that fails on the first finding at `min` or worse.
+    #[cfg(test)]
+    pub fn fail_at_or_above(min: Severity) -> Gate {
+        let mut g = Gate::default();
+        g.set_limits(Limits::fail_at_or_above(min));
+        g
+    }
+
+    pub fn limits(&self) -> Limits {
+        Limits {
+            critical: self.critical,
+            high: self.high,
+            medium: self.medium,
+            low: self.low,
+        }
+    }
+
+    /// Replaces the top-level levels and keeps the categories and scope.
+    /// `--fail-on` uses this: it changes the threshold, not the policy shape.
+    pub fn set_limits(&mut self, l: Limits) {
+        self.critical = l.critical;
+        self.high = l.high;
+        self.medium = l.medium;
+        self.low = l.low;
+    }
+
+    /// Judges a scan's findings. Suppressed findings never count. `baseline`
+    /// is the fingerprints already known before this scan; with `new_only`,
+    /// only findings missing from it are counted, and with no baseline every
+    /// finding is new.
+    pub fn check(
+        &self,
+        findings: &[Finding],
+        baseline: Option<&std::collections::HashSet<String>>,
+    ) -> Result<(), String> {
+        let is_new = |f: &Finding| baseline.is_none_or(|b| !b.contains(&f.fingerprint));
+        let mut pooled = Counts::default();
+        let mut per: std::collections::BTreeMap<&str, Counts> = Default::default();
+        for f in findings
+            .iter()
+            .filter(|f| !f.suppressed && (!self.new_only || is_new(f)))
+        {
+            let cat = f.category.as_str();
+            if self.categories.contains_key(cat) {
+                per.entry(cat).or_default().add(f.severity);
+            } else {
+                pooled.add(f.severity);
             }
         }
-        Ok(())
+        let new = if self.new_only { "new " } else { "" };
+        // Categories first: a rule written for one category is the more
+        // specific statement, so its breach is the one worth reporting.
+        for (cat, counts) in &per {
+            if let Some((name, actual, limit)) = self.categories[*cat].breach(counts) {
+                return Err(format!(
+                    "quality gate failed: {actual} {new}{name} {cat} finding(s), limit is {}",
+                    limit - 1
+                ));
+            }
+        }
+        match self.limits().breach(&pooled) {
+            Some((name, actual, limit)) => Err(format!(
+                "quality gate failed: {actual} {new}{name} finding(s), limit is {}",
+                limit - 1
+            )),
+            None => Ok(()),
+        }
     }
 }
 
@@ -369,44 +469,108 @@ mod tests {
         assert_ne!(a.fingerprint, b.fingerprint);
     }
 
+    fn at(sev: Severity, cat: Category, fp: &str) -> Finding {
+        let mut f = finding("a.py", fp, 1);
+        f.severity = sev;
+        f.category = cat;
+        f.fingerprint = fp.into();
+        f
+    }
+
     #[test]
     fn gate_blocks_on_critical() {
-        let c = Counts {
-            critical: 1,
-            ..Default::default()
-        };
-        assert!(Gate::default().evaluate(&c).is_err());
+        let f = [at(Severity::Critical, Category::Code, "a")];
+        assert!(Gate::default().check(&f, None).is_err());
     }
 
     #[test]
     fn fail_on_threshold_covers_worse_levels_only() {
         let gate = Gate::fail_at_or_above(Severity::High);
+        let medium: Vec<_> = (0..50)
+            .map(|i| at(Severity::Medium, Category::Code, &i.to_string()))
+            .collect();
+        assert!(gate.check(&medium, None).is_ok());
         assert!(gate
-            .evaluate(&Counts {
-                medium: 50,
-                ..Default::default()
-            })
-            .is_ok());
-        assert!(gate
-            .evaluate(&Counts {
-                high: 1,
-                ..Default::default()
-            })
+            .check(&[at(Severity::High, Category::Code, "h")], None)
             .is_err());
         assert!(gate
-            .evaluate(&Counts {
-                critical: 1,
-                ..Default::default()
-            })
+            .check(&[at(Severity::Critical, Category::Code, "c")], None)
             .is_err());
     }
 
     #[test]
     fn gate_passes_when_clean() {
-        let c = Counts {
-            medium: 4,
-            ..Default::default()
-        };
-        assert!(Gate::default().evaluate(&c).is_ok());
+        let f: Vec<_> = (0..4)
+            .map(|i| at(Severity::Medium, Category::Code, &i.to_string()))
+            .collect();
+        assert!(Gate::default().check(&f, None).is_ok());
+    }
+
+    #[test]
+    fn a_category_is_judged_by_its_own_limits() {
+        let mut gate = Gate::fail_at_or_above(Severity::Critical);
+        gate.categories
+            .insert("secret".into(), Limits::fail_at_or_above(Severity::Low));
+        gate.categories
+            .insert("dependency".into(), Limits::default());
+
+        // A low secret fails a gate that otherwise waits for critical...
+        let err = gate
+            .check(&[at(Severity::Low, Category::Secret, "s")], None)
+            .unwrap_err();
+        assert!(err.contains("1 low secret finding(s)"), "{err}");
+        // ...an advisory category never fails, even at critical...
+        assert!(gate
+            .check(&[at(Severity::Critical, Category::Dependency, "d")], None)
+            .is_ok());
+        // ...and everything else still meets the top-level limits.
+        assert!(gate
+            .check(&[at(Severity::High, Category::Code, "c")], None)
+            .is_ok());
+        assert!(gate
+            .check(&[at(Severity::Critical, Category::Misconfig, "m")], None)
+            .is_err());
+    }
+
+    #[test]
+    fn new_only_ignores_what_the_baseline_already_holds() {
+        let mut gate = Gate::fail_at_or_above(Severity::High);
+        gate.new_only = true;
+        let findings = [
+            at(Severity::Critical, Category::Code, "old"),
+            at(Severity::Medium, Category::Code, "fresh"),
+        ];
+        let baseline: std::collections::HashSet<String> = ["old".to_string()].into();
+        assert!(gate.check(&findings, Some(&baseline)).is_ok());
+
+        let worse = [at(Severity::High, Category::Code, "fresh-high")];
+        let err = gate.check(&worse, Some(&baseline)).unwrap_err();
+        assert!(err.contains("1 new high finding(s)"), "{err}");
+
+        // No baseline at all: everything is new, so the backlog counts.
+        assert!(gate.check(&findings, None).is_err());
+    }
+
+    #[test]
+    fn suppressed_findings_never_count_in_any_category() {
+        let mut gate = Gate::default();
+        gate.categories
+            .insert("secret".into(), Limits::fail_at_or_above(Severity::Low));
+        let mut f = at(Severity::Critical, Category::Secret, "s");
+        f.suppressed = true;
+        assert!(gate.check(&[f], None).is_ok());
+    }
+
+    #[test]
+    fn an_old_config_without_the_new_keys_still_loads() {
+        let g: Gate =
+            serde_json::from_str(r#"{"critical":1,"high":1,"medium":null,"low":null}"#).unwrap();
+        assert!(g.categories.is_empty() && !g.new_only);
+        // ...and saving it back does not add keys the user never set.
+        let out = serde_json::to_string(&g).unwrap();
+        assert!(
+            !out.contains("categories") && !out.contains("new_only"),
+            "{out}"
+        );
     }
 }

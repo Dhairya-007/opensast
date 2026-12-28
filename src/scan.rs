@@ -2,7 +2,7 @@
 //! results into one deduplicated set, then apply the quality gate.
 
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +19,9 @@ pub struct ScanRequest {
     pub project: String,
     pub path: PathBuf,
     pub engines: Vec<EngineId>,
+    /// Fingerprints already known, for a gate that counts only new findings.
+    /// `None` means compare against earlier scans of the same project.
+    pub baseline: Option<HashSet<String>>,
 }
 
 /// What a finished scan produced: the merged findings, and every engine that
@@ -28,6 +31,11 @@ pub struct ScanOutcome {
     /// `engine: reason`, one per failure. Non-empty means the results are
     /// incomplete, and an incomplete scan cannot pass the gate.
     pub failed: Vec<String>,
+    /// The gate's verdict on the findings alone. `failed` overrides it.
+    pub gate: Result<(), String>,
+    /// How many live findings the baseline did not hold. Only counted when
+    /// the gate is scoped to new findings.
+    pub new: Option<usize>,
 }
 
 /// Decides a finished scan's status.
@@ -37,21 +45,13 @@ pub struct ScanOutcome {
 /// failed was an error, so one broken engine still let the gate pass. That is
 /// how SonarQube analysed nothing from 0.2.0 to 0.2.2 without a failing build.
 /// Now any failure fails the gate, whatever the remaining engines found.
-pub fn verdict(
-    requested: usize,
-    failed: &[String],
-    counts: &Counts,
-    gate: &crate::model::Gate,
-) -> ScanStatus {
+pub fn verdict(requested: usize, failed: &[String], gate: &Result<(), String>) -> ScanStatus {
     if requested > 0 && failed.len() == requested {
         ScanStatus::Error
-    } else if !failed.is_empty() {
+    } else if !failed.is_empty() || gate.is_err() {
         ScanStatus::Failed
     } else {
-        match gate.evaluate(counts) {
-            Ok(()) => ScanStatus::Passed,
-            Err(_) => ScanStatus::Failed,
-        }
+        ScanStatus::Passed
     }
 }
 
@@ -279,8 +279,48 @@ pub async fn run(
     // A scan where every engine failed is an error, not a clean bill of health;
     // one where any engine failed is incomplete, and cannot pass.
     let ran = req.engines.len() - skipped;
-    let counts = Counts::from_findings(&merged);
-    let status = verdict(ran, &failures, &counts, &cfg.gate);
+    let (baseline, new) = if cfg.gate.new_only {
+        let known = match req.baseline {
+            Some(b) => {
+                log(&format!(
+                    "gate counts new findings only: {} in the baseline",
+                    b.len()
+                ))
+                .await;
+                b
+            }
+            None => {
+                let known: HashSet<String> = store
+                    .known_fingerprints(&req.project, scan_id)
+                    .await?
+                    .into_iter()
+                    .collect();
+                if known.is_empty() {
+                    // The first scan of a project, or a CI runner with no
+                    // history: say that the whole backlog is about to count.
+                    log(&format!(
+                        "gate counts new findings only, but {} has no earlier scan and no \
+                         baseline was given, so every finding is new",
+                        req.project
+                    ))
+                    .await;
+                } else {
+                    log("gate counts new findings only, against earlier scans of this project")
+                        .await;
+                }
+                known
+            }
+        };
+        let n = merged
+            .iter()
+            .filter(|f| !f.suppressed && !known.contains(&f.fingerprint))
+            .count();
+        (Some(known), Some(n))
+    } else {
+        (None, None)
+    };
+    let gate = cfg.gate.check(&merged, baseline.as_ref());
+    let status = verdict(ran, &failures, &gate);
     if !failures.is_empty() && status != ScanStatus::Error {
         tracing::warn!("{}", incomplete_reason(&failures));
     }
@@ -298,6 +338,8 @@ pub async fn run(
     Ok(ScanOutcome {
         findings: merged,
         failed: failures,
+        gate,
+        new,
     })
 }
 
@@ -588,31 +630,21 @@ mod tests {
     fn one_failed_engine_fails_the_gate_even_with_nothing_found() {
         // The 0.2.0–0.2.2 failure: SonarQube errored, the other engines found
         // nothing at or above the gate, and the scan passed.
-        let gate = crate::model::Gate::fail_at_or_above(Severity::Critical);
-        let clean = Counts::default();
         let failed = vec!["sonar: Name or service not known".to_string()];
-        assert_eq!(verdict(7, &failed, &clean, &gate), ScanStatus::Failed);
-        assert_eq!(verdict(7, &[], &clean, &gate), ScanStatus::Passed);
+        assert_eq!(verdict(7, &failed, &Ok(())), ScanStatus::Failed);
+        assert_eq!(verdict(7, &[], &Ok(())), ScanStatus::Passed);
     }
 
     #[test]
     fn every_engine_failing_is_an_error_not_a_gate_failure() {
-        let gate = crate::model::Gate::fail_at_or_above(Severity::Critical);
         let failed = vec!["semgrep: x".to_string(), "trivy: y".to_string()];
-        assert_eq!(
-            verdict(2, &failed, &Counts::default(), &gate),
-            ScanStatus::Error
-        );
+        assert_eq!(verdict(2, &failed, &Ok(())), ScanStatus::Error);
     }
 
     #[test]
     fn findings_over_the_limit_still_fail_a_complete_scan() {
-        let gate = crate::model::Gate::fail_at_or_above(Severity::Critical);
-        let counts = Counts {
-            critical: 1,
-            ..Counts::default()
-        };
-        assert_eq!(verdict(3, &[], &counts, &gate), ScanStatus::Failed);
+        let gate = Err("quality gate failed: 1 critical finding(s), limit is 0".to_string());
+        assert_eq!(verdict(3, &[], &gate), ScanStatus::Failed);
     }
 
     #[test]
@@ -887,7 +919,9 @@ mod tests {
         // ...but excluded from the counts the gate reads.
         let counts = Counts::from_findings(&findings);
         assert_eq!(counts.critical, 1);
-        assert!(crate::model::Gate::default().evaluate(&counts).is_err());
+        assert!(crate::model::Gate::default()
+            .check(&findings, None)
+            .is_err());
     }
 
     #[test]
@@ -897,7 +931,7 @@ mod tests {
         apply_suppressions(&s, &mut findings);
         let counts = Counts::from_findings(&findings);
         assert_eq!(counts.total(), 0);
-        assert!(crate::model::Gate::default().evaluate(&counts).is_ok());
+        assert!(crate::model::Gate::default().check(&findings, None).is_ok());
     }
 
     #[test]

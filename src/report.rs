@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 
 use crate::model::{Finding, Scan, Severity};
 
+/// The key OpenSAST's fingerprint is stored under in SARIF, and read back
+/// from when a SARIF log is used as a `--baseline`.
+pub const SARIF_FINGERPRINT: &str = "opensastFingerprint/v1";
+
 /// SARIF 2.1.0. GitHub code scanning, GitLab and most IDEs read this, so it is
 /// how OpenSAST results get in front of developers without them visiting the
 /// dashboard.
@@ -49,7 +53,7 @@ pub fn sarif(scan: &Scan, findings: &[Finding]) -> Value {
                 "ruleIndex": rule_index[&f.rule_id],
                 "level": sarif_level(f.severity),
                 "message": { "text": message_for(f) },
-                "partialFingerprints": { "opensastFingerprint/v1": f.fingerprint },
+                "partialFingerprints": { SARIF_FINGERPRINT: f.fingerprint },
                 "locations": [{
                     "physicalLocation": {
                         "artifactLocation": { "uri": f.file },

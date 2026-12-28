@@ -354,6 +354,7 @@ async fn scan_project(
         project: key.clone(),
         path: canonical,
         engines: engine_ids,
+        baseline: None,
     };
     let record = scan::new_scan(&req);
     let id = record.id.clone();
@@ -452,6 +453,7 @@ async fn add_codebase(
                 project: key.clone(),
                 path: st.state_dir.clone(),
                 engines: engine_ids.clone(),
+                baseline: None,
             };
             let record = scan::new_scan(&placeholder);
             let scan_id = record.id.clone();
@@ -528,6 +530,7 @@ async fn add_codebase(
                     project: bg_key,
                     path: dest,
                     engines: engine_ids,
+                    baseline: None,
                 };
                 if let Err(e) = scan::run(&bg.store, &cfg, req, &bg_id).await {
                     let _ = bg
@@ -568,6 +571,7 @@ async fn start_scan_for(st: &AppState, key: &str, path: PathBuf) -> anyhow::Resu
         project: key.to_string(),
         path,
         engines: engine_ids,
+        baseline: None,
     };
     let record = scan::new_scan(&req);
     let id = record.id.clone();
@@ -709,6 +713,7 @@ async fn create_scan(
         project,
         path: canonical,
         engines: engine_ids,
+        baseline: None,
     };
     let record = scan::new_scan(&req);
     let id = record.id.clone();

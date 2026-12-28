@@ -16,7 +16,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 use crate::config::Config;
-use crate::model::{EngineId, Gate, Severity};
+use crate::model::{EngineId, Limits, Severity};
 
 pub const FILENAME: &str = ".opensast.toml";
 
@@ -46,12 +46,18 @@ pub struct RepoConfig {
     pub exclude_paths: Option<Vec<String>>,
     /// Shorthand for a gate that fails at this severity and above.
     pub fail_on: Option<String>,
+    /// Count only findings the baseline does not already hold.
+    pub new_only: Option<bool>,
     pub gate: Option<RepoGate>,
 }
 
 /// The gate replaces the machine's gate entirely rather than merging with it:
 /// the file states the repository's whole policy, and a level left out is a
 /// level that does not fail the build. TOML has no null, so "off" is "absent".
+///
+/// A `[gate.<category>]` table judges that category on its own terms instead,
+/// and may sit beside a top-level `fail_on`. An empty one never fails, which
+/// is how a category is made advisory.
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepoGate {
@@ -59,6 +65,57 @@ pub struct RepoGate {
     pub high: Option<u32>,
     pub medium: Option<u32>,
     pub low: Option<u32>,
+    pub secret: Option<RepoLimits>,
+    pub dependency: Option<RepoLimits>,
+    pub misconfig: Option<RepoLimits>,
+    pub code: Option<RepoLimits>,
+}
+
+impl RepoGate {
+    fn has_levels(&self) -> bool {
+        self.critical.is_some()
+            || self.high.is_some()
+            || self.medium.is_some()
+            || self.low.is_some()
+    }
+
+    fn categories(&self) -> [(&'static str, Option<&RepoLimits>); 4] {
+        [
+            ("secret", self.secret.as_ref()),
+            ("dependency", self.dependency.as_ref()),
+            ("misconfig", self.misconfig.as_ref()),
+            ("code", self.code.as_ref()),
+        ]
+    }
+}
+
+/// One category's limits: level by level, or `fail_on`, not both.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepoLimits {
+    pub fail_on: Option<String>,
+    pub critical: Option<u32>,
+    pub high: Option<u32>,
+    pub medium: Option<u32>,
+    pub low: Option<u32>,
+}
+
+impl RepoLimits {
+    fn to_limits(&self, cat: &str) -> Result<Limits> {
+        let levels = Limits {
+            critical: self.critical,
+            high: self.high,
+            medium: self.medium,
+            low: self.low,
+        };
+        match &self.fail_on {
+            Some(_) if levels != Limits::default() => anyhow::bail!(
+                "[gate.{cat}] sets `fail_on` and individual levels; use one or the other"
+            ),
+            Some(level) => Ok(Limits::fail_at_or_above(parse_level(level)?)),
+            None => Ok(levels),
+        }
+    }
 }
 
 impl RepoConfig {
@@ -93,8 +150,17 @@ impl RepoConfig {
     }
 
     fn validate(&self) -> Result<()> {
-        if self.fail_on.is_some() && self.gate.is_some() {
-            anyhow::bail!("set `fail_on` or `[gate]`, not both: they describe the same thing");
+        if let Some(g) = &self.gate {
+            if self.fail_on.is_some() && g.has_levels() {
+                anyhow::bail!(
+                    "set `fail_on` or levels under `[gate]`, not both: they describe the same thing"
+                );
+            }
+            for (cat, limits) in g.categories() {
+                if let Some(l) = limits {
+                    l.to_limits(cat)?;
+                }
+            }
         }
         if let Some(level) = &self.fail_on {
             parse_level(level)?;
@@ -133,19 +199,37 @@ impl RepoConfig {
         if let Some(v) = self.exclude_paths {
             cfg.exclude_paths = v;
         }
-        if let Some(level) = self.fail_on {
-            // Validated in `parse`.
-            if let Ok(sev) = parse_level(&level) {
-                cfg.gate = Gate::fail_at_or_above(sev);
+        // Any gate policy in the file replaces the machine's whole gate, so a
+        // repository is never judged by a mix of its rules and someone else's.
+        let states_gate = self.fail_on.is_some() || self.gate.is_some() || self.new_only.is_some();
+        if states_gate {
+            let mut gate = cfg.gate.clone();
+            gate.categories.clear();
+            if let Some(level) = &self.fail_on {
+                // Validated in `parse`.
+                if let Ok(sev) = parse_level(level) {
+                    gate.set_limits(Limits::fail_at_or_above(sev));
+                }
             }
-        }
-        if let Some(g) = self.gate {
-            cfg.gate = Gate {
-                critical: g.critical,
-                high: g.high,
-                medium: g.medium,
-                low: g.low,
-            };
+            if let Some(g) = &self.gate {
+                if g.has_levels() {
+                    gate.set_limits(Limits {
+                        critical: g.critical,
+                        high: g.high,
+                        medium: g.medium,
+                        low: g.low,
+                    });
+                }
+                for (cat, limits) in g.categories() {
+                    if let Some(Ok(l)) = limits.map(|l| l.to_limits(cat)) {
+                        gate.categories.insert(cat.to_string(), l);
+                    }
+                }
+            }
+            if let Some(n) = self.new_only {
+                gate.new_only = n;
+            }
+            cfg.gate = gate;
         }
     }
 }
@@ -245,8 +329,37 @@ mod tests {
     }
 
     #[test]
-    fn fail_on_and_gate_together_are_ambiguous() {
+    fn fail_on_and_gate_levels_together_are_ambiguous() {
         assert!(RepoConfig::parse("fail_on = \"high\"\n[gate]\ncritical = 1").is_err());
+        assert!(RepoConfig::parse("[gate.secret]\nfail_on = \"low\"\ncritical = 1").is_err());
+    }
+
+    #[test]
+    fn categories_sit_beside_a_top_level_fail_on() {
+        let mut cfg = Config::default();
+        RepoConfig::parse(
+            r#"
+            fail_on = "critical"
+            new_only = true
+            [gate.secret]
+            fail_on = "low"
+            [gate.misconfig]
+            "#,
+        )
+        .unwrap()
+        .apply(&mut cfg);
+        assert_eq!(cfg.gate.critical, Some(1));
+        assert_eq!(cfg.gate.high, None);
+        assert!(cfg.gate.new_only);
+        assert_eq!(cfg.gate.categories["secret"].low, Some(1));
+        // An empty table makes the category advisory.
+        assert_eq!(cfg.gate.categories["misconfig"], Limits::default());
+        assert!(!cfg.gate.categories.contains_key("dependency"));
+    }
+
+    #[test]
+    fn an_unknown_category_is_an_error() {
+        assert!(RepoConfig::parse("[gate.secrets]\nfail_on = \"low\"").is_err());
     }
 
     #[test]

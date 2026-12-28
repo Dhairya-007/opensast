@@ -18,6 +18,17 @@ fail_on = "high"
 # critical = 1
 # high = 5
 
+# Count only findings that earlier scans (or --baseline) had not seen.
+# new_only = true
+
+# A category can have its own bar: secret, dependency, misconfig or code.
+# These sit beside a top-level fail_on. An empty table never fails.
+# [gate.secret]
+# fail_on = "low"
+# [gate.dependency]
+# critical = 3
+# [gate.misconfig]
+
 # Semgrep registry packs or rule URLs, in addition to .opensast/rules/.
 semgrep_rules = ["p/security-audit", "p/secrets", "p/owasp-top-ten"]
 
