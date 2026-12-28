@@ -142,6 +142,8 @@ impl Default for Gate {
             high: Some(1),
             medium: None,
             low: None,
+            categories: Default::default(),
+            new_only: false,
         }
     }
 }

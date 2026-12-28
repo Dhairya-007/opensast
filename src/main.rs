@@ -9,6 +9,7 @@ mod explain;
 mod model;
 mod precommit;
 mod preflight;
+mod repo_config;
 mod report;
 mod scan;
 mod server;
@@ -156,6 +157,15 @@ enum Command {
         /// Exit 0 even when the quality gate fails.
         #[arg(long)]
         no_gate: bool,
+        /// Count only findings that are new: not in the baseline, or not in
+        /// any earlier scan of this project when no baseline is given.
+        #[arg(long)]
+        new_only: bool,
+        /// What "new" is measured against: a stored scan id, or a file written
+        /// by `scan --json` or `--sarif` (a CI artifact from the main branch).
+        /// Implies --new-only.
+        #[arg(long, value_name = "SCAN_ID|FILE")]
+        baseline: Option<String>,
         /// Print the result as JSON instead of a human summary.
         #[arg(long)]
         json: bool,
@@ -386,15 +396,32 @@ async fn real_main() -> Result<()> {
             html,
             fail_on,
             no_gate,
+            new_only,
+            baseline,
             json,
         } => {
-            if let Some(level) = &fail_on {
-                cfg.gate = model::Gate::fail_at_or_above(Severity::parse(level));
-            }
             let store = Store::open(&dir)?;
             let canonical = path
                 .canonicalize()
                 .with_context(|| format!("cannot read {}", path.display()))?;
+            // The repository's own policy goes over the machine config, and
+            // flags go over both.
+            let (repo_cfg, policy) = repo_config::effective(&cfg, &canonical)?;
+            cfg = repo_cfg;
+            if let Some(level) = &fail_on {
+                // The threshold only: categories and scope the policy sets stay.
+                cfg.gate
+                    .set_limits(model::Limits::fail_at_or_above(repo_config::parse_level(
+                        level,
+                    )?));
+            }
+            let baseline = match &baseline {
+                Some(b) => Some(load_baseline(&store, b).await?),
+                None => None,
+            };
+            if new_only || baseline.is_some() {
+                cfg.gate.new_only = true;
+            }
             let project = project.unwrap_or_else(|| {
                 canonical
                     .file_name()
@@ -404,6 +431,9 @@ async fn real_main() -> Result<()> {
             let ids = resolve_engines(chosen.as_deref(), &cfg)?;
 
             if !json {
+                if let Some(p) = &policy {
+                    println!("policy from {}", p.display());
+                }
                 println!(
                     "scanning {} with {}",
                     canonical.display(),
@@ -418,6 +448,7 @@ async fn real_main() -> Result<()> {
                 project: project.clone(),
                 path: canonical,
                 engines: ids,
+                baseline,
             };
             let record = scan::new_scan(&req);
             let scan_id = record.id.clone();
@@ -433,7 +464,7 @@ async fn real_main() -> Result<()> {
             // An engine that did not finish fails the gate before any count is
             // read: a clean result from an incomplete scan is not clean.
             let gate_result = if outcome.failed.is_empty() {
-                cfg.gate.evaluate(&scan_row.counts)
+                outcome.gate.clone()
             } else {
                 Err(scan::incomplete_reason(&outcome.failed))
             };
@@ -447,12 +478,17 @@ async fn real_main() -> Result<()> {
                         "passed": gate_result.is_ok(),
                         "reason": gate_result.as_ref().err(),
                         "failed_engines": outcome.failed,
+                        "new_only": cfg.gate.new_only,
+                        "new_findings": outcome.new,
                     },
                     "findings": findings,
                 });
                 println!("{}", serde_json::to_string_pretty(&doc)?);
             } else {
                 print_summary(&scan_row, &findings);
+                if let Some(n) = outcome.new {
+                    println!("{n} of them new — the gate counts only these");
+                }
             }
 
             if let Some(p) = sarif {
@@ -556,7 +592,7 @@ async fn real_main() -> Result<()> {
             fail_on,
             semgrep,
         } => {
-            let threshold = Severity::parse(&fail_on);
+            let threshold = repo_config::parse_level(&fail_on)?;
             let outcome = precommit::check(&cfg, &repo, threshold, semgrep, |m| {
                 eprintln!("opensast: {m}")
             })
@@ -1005,6 +1041,47 @@ fn resolve_engines(chosen: Option<&[String]>, cfg: &Config) -> Result<Vec<Engine
     Ok(ids)
 }
 
+/// Reads the fingerprints a `--baseline` names: a file `scan --json` or
+/// `--sarif` wrote, or else a stored scan id.
+async fn load_baseline(store: &Store, spec: &str) -> Result<std::collections::HashSet<String>> {
+    let path = std::path::Path::new(spec);
+    if path.is_file() {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("reading baseline {}", path.display()))?;
+        let doc: serde_json::Value = serde_json::from_str(&text)
+            .with_context(|| format!("baseline {} is not JSON", path.display()))?;
+        return baseline_fingerprints(&doc)
+            .with_context(|| format!("reading baseline {}", path.display()));
+    }
+    let findings = store.findings(spec).await?;
+    if findings.is_empty() && store.scan(spec).await?.is_none() {
+        anyhow::bail!(
+            "--baseline {spec:?} is neither a file nor a stored scan id (see `opensast scans`)"
+        );
+    }
+    Ok(findings.into_iter().map(|f| f.fingerprint).collect())
+}
+
+/// Fingerprints from a `scan --json` document or a SARIF log.
+fn baseline_fingerprints(doc: &serde_json::Value) -> Result<std::collections::HashSet<String>> {
+    if let Some(findings) = doc["findings"].as_array() {
+        return Ok(findings
+            .iter()
+            .filter_map(|f| f["fingerprint"].as_str().map(String::from))
+            .collect());
+    }
+    if let Some(runs) = doc["runs"].as_array() {
+        return Ok(runs
+            .iter()
+            .filter_map(|r| r["results"].as_array())
+            .flatten()
+            .filter_map(|r| r["partialFingerprints"][report::SARIF_FINGERPRINT].as_str())
+            .map(String::from)
+            .collect());
+    }
+    anyhow::bail!("expected the output of `opensast scan --json` or a SARIF log")
+}
+
 fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
     let c = &scan_row.counts;
     println!(
@@ -1111,6 +1188,59 @@ fn truncate(s: &str, n: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_baseline_reads_json_output_and_sarif_alike() {
+        let json = serde_json::json!({
+            "scan": {}, "gate": {},
+            "findings": [{"fingerprint": "aaaa"}, {"fingerprint": "bbbb"}],
+        });
+        let fps = baseline_fingerprints(&json).unwrap();
+        assert!(fps.contains("aaaa") && fps.contains("bbbb"));
+
+        // Round-trips through the SARIF this binary writes, not a hand-built one.
+        let mut f = model::Finding {
+            fingerprint: "cccc".into(),
+            engine: EngineId::Semgrep,
+            also_reported_by: vec![],
+            rule_id: "r".into(),
+            title: "t".into(),
+            description: String::new(),
+            severity: Severity::High,
+            file: "a.py".into(),
+            line: 1,
+            end_line: None,
+            cwe: vec![],
+            owasp: vec![],
+            remediation: None,
+            snippet: None,
+            reference: None,
+            suppressed: false,
+            category: model::Category::Code,
+            deep_link: None,
+        };
+        f.fingerprint = "cccc".into();
+        let scan_row = model::Scan {
+            id: "s".into(),
+            project: "p".into(),
+            path: "/x".into(),
+            status: ScanStatus::Passed,
+            started_at: String::new(),
+            finished_at: None,
+            engines: vec![],
+            languages: vec![],
+            counts: Default::default(),
+            message: None,
+        };
+        let sarif = report::sarif(&scan_row, &[f]);
+        let fps = baseline_fingerprints(&sarif).unwrap();
+        assert_eq!(
+            fps.into_iter().collect::<Vec<_>>(),
+            vec!["cccc".to_string()]
+        );
+
+        assert!(baseline_fingerprints(&serde_json::json!({"x": 1})).is_err());
+    }
 
     #[test]
     fn resolves_and_dedupes_engines() {

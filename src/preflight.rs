@@ -148,7 +148,7 @@ pub fn docker_missing(installed: bool) -> Missing {
              so the daemon has to be up."
         } else {
             "OpenSAST runs SonarQube and every analyzer in containers, so that you do not have \
-             to install four separate toolchains yourself."
+             to install seven analyzers and their toolchains yourself."
         },
         steps,
         docs: "https://docs.docker.com/get-started/get-docker/",

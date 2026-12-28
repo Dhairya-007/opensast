@@ -354,6 +354,7 @@ async fn scan_project(
         project: key.clone(),
         path: canonical,
         engines: engine_ids,
+        baseline: None,
     };
     let record = scan::new_scan(&req);
     let id = record.id.clone();
@@ -452,6 +453,7 @@ async fn add_codebase(
                 project: key.clone(),
                 path: st.state_dir.clone(),
                 engines: engine_ids.clone(),
+                baseline: None,
             };
             let record = scan::new_scan(&placeholder);
             let scan_id = record.id.clone();
@@ -499,12 +501,37 @@ async fn add_codebase(
                 // gets served.
                 let _ = bg.store.set_scan_path(&bg_id, &shown).await;
 
+                // Only now does the repository's `.opensast.toml` exist to read.
+                let base = bg.cfg.read().await.clone();
+                let cfg = match crate::repo_config::effective(&base, &dest) {
+                    Ok((cfg, _)) => cfg,
+                    Err(e) => {
+                        let _ = bg.store.append_log(&bg_id, &format!("{e:#}")).await;
+                        let _ = bg
+                            .store
+                            .set_status(&bg_id, ScanStatus::Error, Some(&format!("{e:#}")))
+                            .await;
+                        return;
+                    }
+                };
+                let repo_engines: Vec<EngineId> = cfg
+                    .engines
+                    .iter()
+                    .filter_map(|e| EngineId::parse(e))
+                    .collect();
+                let engine_ids = if repo_engines != engine_ids {
+                    let _ = bg.store.set_engines(&bg_id, &repo_engines).await;
+                    repo_engines
+                } else {
+                    engine_ids
+                };
+
                 let req = ScanRequest {
                     project: bg_key,
                     path: dest,
                     engines: engine_ids,
+                    baseline: None,
                 };
-                let cfg = bg.cfg.read().await.clone();
                 if let Err(e) = scan::run(&bg.store, &cfg, req, &bg_id).await {
                     let _ = bg
                         .store
@@ -544,6 +571,7 @@ async fn start_scan_for(st: &AppState, key: &str, path: PathBuf) -> anyhow::Resu
         project: key.to_string(),
         path,
         engines: engine_ids,
+        baseline: None,
     };
     let record = scan::new_scan(&req);
     let id = record.id.clone();
@@ -662,7 +690,10 @@ async fn create_scan(
         return Err(anyhow::anyhow!("{} is not a directory", canonical.display()).into());
     }
 
-    let cfg = st.cfg.read().await.clone();
+    // Read here as well as in the scan itself, so a broken `.opensast.toml` is
+    // a 400 the form can show rather than a scan that dies in the background.
+    let base = st.cfg.read().await.clone();
+    let (cfg, _) = crate::repo_config::effective(&base, &canonical)?;
     let project = body.project.unwrap_or_else(|| {
         canonical
             .file_name()
@@ -682,6 +713,7 @@ async fn create_scan(
         project,
         path: canonical,
         engines: engine_ids,
+        baseline: None,
     };
     let record = scan::new_scan(&req);
     let id = record.id.clone();
@@ -700,8 +732,12 @@ fn spawn_scan(st: AppState, req: ScanRequest, id: String) {
             Ok(p) => p,
             Err(_) => return,
         };
-        let cfg = st.cfg.read().await.clone();
-        if let Err(e) = scan::run(&st.store, &cfg, req, &id).await {
+        let base = st.cfg.read().await.clone();
+        let result = match crate::repo_config::effective(&base, &req.path) {
+            Ok((cfg, _)) => scan::run(&st.store, &cfg, req, &id).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = result {
             let _ = st
                 .store
                 .append_log(&id, &format!("scan failed: {e:#}"))

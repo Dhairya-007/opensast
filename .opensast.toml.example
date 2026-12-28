@@ -1,0 +1,41 @@
+# .opensast.toml — this repository's own policy. Commit it.
+#
+# Precedence, weakest first: the machine config (~/.opensast/config.json),
+# then this file, then command-line flags. Only policy keys are accepted here:
+# images, SonarQube URLs and credentials stay in the machine config, because a
+# repository being scanned must not choose what runs on the scanning machine.
+# An unknown or misspelt key is an error, not a silent no-op.
+
+# Which engines run. Defaults to all seven.
+engines = ["sonar", "semgrep", "gitleaks", "trivy", "osv", "checkov", "trufflehog"]
+
+# Fail the build at this severity and above...
+fail_on = "high"
+
+# ...or spell out the gate instead (not both). A level left out does not fail
+# the build. Each value is how many findings at that level it takes to fail.
+# [gate]
+# critical = 1
+# high = 5
+
+# Count only findings that earlier scans (or --baseline) had not seen.
+# new_only = true
+
+# A category can have its own bar: secret, dependency, misconfig or code.
+# These sit beside a top-level fail_on. An empty table never fails.
+# [gate.secret]
+# fail_on = "low"
+# [gate.dependency]
+# critical = 3
+# [gate.misconfig]
+
+# Semgrep registry packs or rule URLs, in addition to .opensast/rules/.
+semgrep_rules = ["p/security-audit", "p/secrets", "p/owasp-top-ten"]
+
+# SonarQube issue types to report. Code smells are off by default.
+# sonar_types = ["VULNERABILITY", "BUG"]
+
+# Directory names whose findings are dropped as generated output. This
+# replaces the default list (.git, node_modules, target, __pycache__ and the
+# rest), so keep those in it if you set it.
+# exclude_paths = [".git", "node_modules", "target", "generated"]
