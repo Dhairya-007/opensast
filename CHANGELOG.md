@@ -35,6 +35,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Link to one finding.** `#/scan/<id>/<fingerprint>` opens the dashboard on that finding, and a `&token=…` beside a route keeps the route instead of dropping it.
 
+- **`opensast explain --triage`.** Gives the worst findings of a scan (20 by default) a verdict — likely real, needs context, likely false positive — with the reason and a confidence, and lists them likely-real first, four requests at a time. Replies are structured outputs checked against a schema; a request that fails is listed as not judged, never dropped. `--json` for scripts. It says how many findings it is about to send before sending, and is off unless `ANTHROPIC_API_KEY` is set.
+
+### Changed
+
+- `explain` now calls the API through the official Anthropic Rust SDK instead of hand-built HTTP, with the server-side refusal fallback on, so a request the model declines is answered by another model rather than failing. The minimum Rust version for building from source rises to 1.94.1, which the SDK needs.
 - **Time to fix.** A project's Trends tab has a table of how many findings of each severity were fixed, the median time from the scan a finding first appeared in to the first scan without it, how many are still open, and how old the oldest open one is. Scans in which an engine failed are left out and counted: a finding missing from an incomplete scan was not fixed, it was not looked for. Also in `/api/projects/{key}/trend` as `fix`.
 - **Scan with no network: `--offline`.** `opensast offline prepare [<repo>]` pulls every analyzer image, caches the Semgrep rule packs (including the mobile ones), and downloads Trivy's vulnerability and Java databases and OSV-Scanner's database for each ecosystem in the repository. `scan --offline` then runs every analyzer with `--network none` against those copies — Trivy with every update and lookup switched off, OSV-Scanner in its offline mode — and `--image` works offline too. A scan that needs something unprepared stops before the first container and lists all of it; data older than a week gets a warning. `opensast offline status` shows what is prepared and how old it is.
 

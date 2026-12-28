@@ -2,7 +2,7 @@
 name = "opensast"
 version = "0.2.3"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.94.1"
 description = "Automated SAST on top of SonarQube Community Edition, with extra open-source engines merged into one dashboard."
 license = "Apache-2.0"
 repository = "https://github.com/Dhairya-007/opensast"
@@ -31,6 +31,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4"] }
 walkdir = "3"
 toml = { version = "0.9", default-features = false, features = ["parse", "serde"] }
+anthropic = "0.5.0"
 
 [profile.release]
 opt-level = "z"
