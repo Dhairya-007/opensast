@@ -6,6 +6,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **`.opensast.toml`: policy that travels with the repository.** The engines, the gate (`fail_on` or a `[gate]` table), the Semgrep rule packs, the SonarQube issue types and the excluded directories can be set by the repository being scanned, checked in and reviewed with the code. Two repositories on one machine no longer have to share one gate. Precedence is machine config, then the file, then flags. Images, SonarQube URLs and credentials are refused: a scanned repository does not get to choose what runs on the scanning machine or where its token goes. Unknown keys are an error, not a silent no-op. Applied to scans started from the dashboard too, including cloned repositories, whose recorded engine list is corrected once the file can be read.
+
+### Fixed
+
+- `--fail-on` accepted any string and treated an unrecognised one as `info`, so `--fail-on hgih` failed every build on informational findings. It now names the valid levels and stops.
+
 ## [0.2.3] — 2026-12-20
 
 ### Fixed

@@ -92,6 +92,16 @@ pub async fn run(
     ))
     .await;
 
+    // The policy itself was applied by the caller, which needs it to choose
+    // engines before this runs; saying so here puts it in the scan log too.
+    if source.join(crate::repo_config::FILENAME).is_file() {
+        log(&format!(
+            "policy from {} (engines, gate and rules as the repository sets them)",
+            crate::repo_config::FILENAME
+        ))
+        .await;
+    }
+
     // Say up front where this scan will be shallower than it looks. Reading
     // "0 findings" as "clean" is the failure this prevents.
     for line in crate::coverage::caveats_for(&langs) {

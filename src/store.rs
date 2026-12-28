@@ -116,6 +116,19 @@ impl Store {
         Ok(())
     }
 
+    /// Corrects the engine list a scan was recorded with. A scan of a cloned
+    /// repository is recorded before the clone exists, so before its
+    /// `.opensast.toml` can be read.
+    pub async fn set_engines(&self, id: &str, engines: &[EngineId]) -> Result<()> {
+        let names: Vec<&str> = engines.iter().map(|e| e.as_str()).collect();
+        let c = self.conn.lock().await;
+        c.execute(
+            "UPDATE scans SET engines=?2 WHERE id=?1",
+            params![id, names.join(",")],
+        )?;
+        Ok(())
+    }
+
     pub async fn set_languages(&self, id: &str, langs: &[String]) -> Result<()> {
         let c = self.conn.lock().await;
         c.execute(

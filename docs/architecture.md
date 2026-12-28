@@ -123,6 +123,7 @@ it.
 | --- | --- |
 | Repository → analyzer | `/src` mounted read-only, `--cap-drop ALL`, `--security-opt no-new-privileges` |
 | Analyzer → network | `--network none` by default; opted into only by Semgrep, Trivy, OSV and the Sonar scanner, each with a comment saying why. Checkov runs with no network at all |
+| Repository → config | `.opensast.toml` may set policy only: engines, gate, rule packs, issue types, excluded directories. `images`, the SonarQube URLs and every credential are refused by name in `repo_config.rs`, and unknown keys are an error, so a scanned repository cannot pick the containers that run or redirect the token |
 | Findings → dashboard | DOM built with `createElement`/`textContent`. The one `innerHTML` in `web/` is the code viewer assigning highlight.js output, which escapes `&`, `<` and `>`; the language comes from a fixed table, not the repository, and any failure falls back to `textContent` |
 | Secrets → storage | gitleaks runs with `--redact`; Trufflehog's report carries the raw secret and the parser never reads that field. Either way a credential never reaches the database or a report |
 | Findings → Anthropic | Nothing leaves the machine unless `ANTHROPIC_API_KEY` is set and `explain` is run. What it sends is built field by field in `explain.rs`, not serialized from a `Finding` |

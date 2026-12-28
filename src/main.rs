@@ -9,6 +9,7 @@ mod explain;
 mod model;
 mod precommit;
 mod preflight;
+mod repo_config;
 mod report;
 mod scan;
 mod server;
@@ -388,13 +389,17 @@ async fn real_main() -> Result<()> {
             no_gate,
             json,
         } => {
-            if let Some(level) = &fail_on {
-                cfg.gate = model::Gate::fail_at_or_above(Severity::parse(level));
-            }
             let store = Store::open(&dir)?;
             let canonical = path
                 .canonicalize()
                 .with_context(|| format!("cannot read {}", path.display()))?;
+            // The repository's own policy goes over the machine config, and
+            // flags go over both.
+            let (repo_cfg, policy) = repo_config::effective(&cfg, &canonical)?;
+            cfg = repo_cfg;
+            if let Some(level) = &fail_on {
+                cfg.gate = model::Gate::fail_at_or_above(repo_config::parse_level(level)?);
+            }
             let project = project.unwrap_or_else(|| {
                 canonical
                     .file_name()
@@ -404,6 +409,9 @@ async fn real_main() -> Result<()> {
             let ids = resolve_engines(chosen.as_deref(), &cfg)?;
 
             if !json {
+                if let Some(p) = &policy {
+                    println!("policy from {}", p.display());
+                }
                 println!(
                     "scanning {} with {}",
                     canonical.display(),
@@ -548,7 +556,7 @@ async fn real_main() -> Result<()> {
             fail_on,
             semgrep,
         } => {
-            let threshold = Severity::parse(&fail_on);
+            let threshold = repo_config::parse_level(&fail_on)?;
             let outcome = precommit::check(&cfg, &repo, threshold, semgrep, |m| {
                 eprintln!("opensast: {m}")
             })

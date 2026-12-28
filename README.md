@@ -398,6 +398,36 @@ The directory is checked into the repository, so the rules travel with the code 
 
 To share rules across repositories, point `semgrep_rules` in the config at a registry pack or a URL — see [Configuration](#configuration).
 
+## Policy that travels with the repository
+
+The machine config says how OpenSAST runs on this machine. What counts as a
+failing build is the repository's call, so a `.opensast.toml` at the root sets
+it — checked in, and reviewed like the code:
+
+```toml
+# .opensast.toml
+engines = ["semgrep", "gitleaks", "trivy", "osv"]
+fail_on = "high"
+semgrep_rules = ["p/security-audit", "p/owasp-top-ten"]
+```
+
+```console
+$ opensast scan .
+policy from /srv/payments-api/.opensast.toml
+scanning /srv/payments-api with semgrep, gitleaks, trivy, osv
+```
+
+Flags still win: `--engines` and `--fail-on` override the file, which
+overrides the machine config. `[gate]` can be spelt out level by level instead
+of `fail_on`; a level left out does not fail the build.
+
+Only policy is accepted. `images`, the SonarQube URLs and every credential are
+refused with an error, because a repository being scanned must not choose
+which containers run on the scanning machine or where its token is sent. An
+unknown or misspelt key is an error too — a `[gaet]` that was quietly ignored
+would leave a repository believing it had a gate it did not have. See
+[`.opensast.toml.example`](.opensast.toml.example).
+
 ## Accepting known findings
 
 No team adopting a SAST tool on an existing codebase can clear the backlog at
@@ -463,7 +493,8 @@ jobs:
 
 ## Configuration
 
-`.opensast/config.json`, created on first run. Override the location with
+Per-repository policy goes in [`.opensast.toml`](#policy-that-travels-with-the-repository).
+Everything else is `.opensast/config.json`, created on first run. Override the location with
 `OPENSAST_HOME` or `--home`.
 
 ```jsonc
