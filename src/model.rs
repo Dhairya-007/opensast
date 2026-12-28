@@ -162,6 +162,26 @@ pub struct Finding {
     /// reviewer can open SonarQube's own view of it rather than hunting for it.
     #[serde(default)]
     pub deep_link: Option<String>,
+    /// The dependency this finding is about, when it is about one. Carried as
+    /// data rather than left in the remediation text, so upgrades can be
+    /// planned across every finding on the same package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<Package>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Package {
+    pub name: String,
+    /// As installed or locked.
+    pub version: String,
+    /// `pip`, `npm`, `PyPI`, `Go`… as the engine names it. Engines disagree on
+    /// spelling, so compare it case-insensitively and do not rely on it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ecosystem: String,
+    /// Every version the engine says fixes this. More than one when fixes were
+    /// backported: Trivy writes "2.2.28, 3.2.13, 4.0.4", one per branch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fixed: Vec<String>,
 }
 
 impl Finding {
@@ -450,6 +470,7 @@ mod tests {
             suppressed: false,
             category: Category::Code,
             deep_link: None,
+            package: None,
         };
         f.compute_fingerprint();
         f

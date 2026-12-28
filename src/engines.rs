@@ -174,6 +174,7 @@ fn base(engine: EngineId, severity: Severity, file: String, line: u32) -> Findin
         suppressed: false,
         category: Category::Code,
         deep_link: None,
+        package: None,
     }
 }
 
@@ -492,6 +493,8 @@ impl Engine for Trivy {
         let mut out = vec![];
         for res in v["Results"].as_array().into_iter().flatten() {
             let target = rel(res["Target"].as_str().unwrap_or_default());
+            // `pip`, `npm`, `gomod`… for the package results; absent for config.
+            let ecosystem = res["Type"].as_str().unwrap_or_default();
 
             for vuln in res["Vulnerabilities"].as_array().into_iter().flatten() {
                 let id = vuln["VulnerabilityID"].as_str().unwrap_or("CVE");
@@ -513,16 +516,15 @@ impl Engine for Trivy {
                     .to_string();
                 f.cwe = strings(vuln.get("CweIDs"));
                 f.reference = vuln["PrimaryURL"].as_str().map(String::from);
-                f.remediation = match vuln["FixedVersion"].as_str() {
-                    Some(fixed) if !fixed.is_empty() => {
-                        Some(format!("Upgrade {pkg} to {fixed} or later."))
-                    }
-                    _ => Some(format!(
-                        "No fixed version is published yet. Check whether your code reaches the \
-                         affected part of {pkg}, and pin or replace it if it does."
-                    )),
-                };
+                let fixed = crate::fixes::split_fixed(vuln["FixedVersion"].as_str().unwrap_or(""));
+                f.remediation = Some(upgrade_advice(pkg, installed, &fixed));
                 f.category = Category::Dependency;
+                f.package = Some(crate::model::Package {
+                    name: pkg.to_string(),
+                    version: installed.to_string(),
+                    ecosystem: ecosystem.to_string(),
+                    fixed,
+                });
                 out.push(finish(f));
             }
 
@@ -652,8 +654,15 @@ impl Engine for Osv {
                         };
                     }
                     f.reference = Some(format!("https://osv.dev/vulnerability/{id}"));
-                    f.remediation = fixed_version(vuln, pkg);
+                    let fixed = fixed_versions(vuln, pkg);
+                    f.remediation = Some(upgrade_advice(pkg, version, &fixed));
                     f.category = Category::Dependency;
+                    f.package = Some(crate::model::Package {
+                        name: pkg.to_string(),
+                        version: version.to_string(),
+                        ecosystem: ecosystem.to_string(),
+                        fixed,
+                    });
                     if !ecosystem.is_empty() {
                         f.snippet = Some(format!("{ecosystem}: {pkg}@{version}"));
                     }
@@ -698,23 +707,45 @@ fn severity_of(vuln: &Value, groups: &Value) -> Severity {
     }
 }
 
-/// The first fixed version OSV knows about, as advice rather than a range dump.
-fn fixed_version(vuln: &Value, pkg: &str) -> Option<String> {
-    let fixed = vuln["affected"]
+/// Every fixed version OSV records for *this* package.
+///
+/// An advisory's `affected` list can name several packages, and each has its
+/// own ranges. Taking the first `fixed` event of the whole record, as this
+/// used to, could hand back another package's version, or a fix from an older
+/// branch than the one installed.
+fn fixed_versions(vuln: &Value, pkg: &str) -> Vec<String> {
+    let mut out: Vec<String> = vuln["affected"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|a| {
+            a["package"]["name"]
+                .as_str()
+                .is_none_or(|n| n.eq_ignore_ascii_case(pkg))
+        })
         .flat_map(|a| a["ranges"].as_array().into_iter().flatten())
         .flat_map(|r| r["events"].as_array().into_iter().flatten())
         .filter_map(|e| e["fixed"].as_str())
-        .next();
-    Some(match fixed {
+        .map(String::from)
+        .collect();
+    out.dedup();
+    out
+}
+
+/// Advice naming the fix for the installed version, rather than a list.
+fn upgrade_advice(pkg: &str, installed: &str, fixed: &[String]) -> String {
+    match crate::fixes::first_fix_after(installed, fixed) {
         Some(v) => format!("Upgrade {pkg} to {v} or later."),
+        None if !fixed.is_empty() => format!(
+            "Upgrade {pkg}: fixed in {}. None of those is newer than {installed}, so check \
+             which release line you are on.",
+            fixed.join(", ")
+        ),
         None => format!(
             "No fixed version is published yet. Check whether your code reaches the affected \
              part of {pkg}, and pin or replace it if it does."
         ),
-    })
+    }
 }
 
 // ---------------------------------------------------------------- Checkov ---
@@ -1179,6 +1210,56 @@ mod tests {
         assert!(f[0].remediation.as_ref().unwrap().contains("4.17.21"));
         assert_eq!(f[1].file, "Dockerfile");
         assert_eq!(f[1].line, 1);
+        let p = f[0]
+            .package
+            .as_ref()
+            .expect("a dependency finding names its package");
+        assert_eq!((p.name.as_str(), p.version.as_str()), ("lodash", "4.17.20"));
+        assert_eq!(p.fixed, vec!["4.17.21"]);
+        assert!(
+            f[1].package.is_none(),
+            "a misconfiguration is not about a package"
+        );
+    }
+
+    #[test]
+    fn trivy_advice_names_the_fix_on_the_installed_branch() {
+        let raw = r#"{"Results":[{"Target":"/src/requirements.txt","Type":"pip","Vulnerabilities":[
+          {"VulnerabilityID":"CVE-2022-28346","PkgName":"django","InstalledVersion":"3.2.1",
+           "FixedVersion":"2.2.28, 3.2.13, 4.0.4","Severity":"CRITICAL"}]}]}"#;
+        let f = Trivy.parse(raw).unwrap();
+        assert_eq!(
+            f[0].remediation.as_deref(),
+            Some("Upgrade django to 3.2.13 or later.")
+        );
+        let p = f[0].package.as_ref().unwrap();
+        assert_eq!(p.ecosystem, "pip");
+        assert_eq!(p.fixed.len(), 3);
+    }
+
+    #[test]
+    fn osv_takes_fixes_from_this_package_and_this_branch() {
+        // One advisory, two packages, two release lines. The first `fixed`
+        // event in the record belongs to another package and an older line.
+        let raw = r#"{"results":[{"source":{"path":"/src/poetry.lock"},"packages":[
+          {"package":{"name":"django","version":"3.2.1","ecosystem":"PyPI"},
+           "vulnerabilities":[{"id":"GHSA-x","aliases":["CVE-2022-28346"],
+             "affected":[
+               {"package":{"name":"django-other","ecosystem":"PyPI"},
+                "ranges":[{"events":[{"introduced":"0"},{"fixed":"1.0.0"}]}]},
+               {"package":{"name":"django","ecosystem":"PyPI"},
+                "ranges":[{"events":[{"introduced":"2.2"},{"fixed":"2.2.28"}]},
+                          {"events":[{"introduced":"3.2"},{"fixed":"3.2.13"}]}]}]}],
+           "groups":[]}]}]}"#;
+        let f = Osv.parse(raw).unwrap();
+        assert_eq!(
+            f[0].remediation.as_deref(),
+            Some("Upgrade django to 3.2.13 or later.")
+        );
+        assert_eq!(
+            f[0].package.as_ref().unwrap().fixed,
+            vec!["2.2.28", "3.2.13"]
+        );
     }
 
     #[test]

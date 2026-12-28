@@ -6,6 +6,7 @@ mod detect;
 mod docker;
 mod engines;
 mod explain;
+mod fixes;
 mod model;
 mod precommit;
 mod preflight;
@@ -178,6 +179,15 @@ enum Command {
         /// Write here instead of stdout.
         #[arg(long, short)]
         out: Option<PathBuf>,
+    },
+    /// Plan dependency upgrades: one line per package, with the version that
+    /// fixes every advisory on it, instead of one row per CVE.
+    Fixes {
+        /// Scan to plan from. Defaults to the most recent scan.
+        scan_id: Option<String>,
+        /// Print the plan as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// List the scans on record.
     Scans {
@@ -482,6 +492,7 @@ async fn real_main() -> Result<()> {
                         "new_findings": outcome.new,
                     },
                     "findings": findings,
+                    "upgrades": fixes::plan(&findings),
                 });
                 println!("{}", serde_json::to_string_pretty(&doc)?);
             } else {
@@ -543,6 +554,35 @@ async fn real_main() -> Result<()> {
                     println!("written to {}", p.display());
                 }
                 None => println!("{body}"),
+            }
+        }
+
+        Command::Fixes { scan_id, json } => {
+            let store = Store::open(&dir)?;
+            let scan_row = match scan_id {
+                Some(id) => store
+                    .scan(&id)
+                    .await?
+                    .with_context(|| format!("no scan with id {id}"))?,
+                None => store
+                    .scans(1)
+                    .await?
+                    .into_iter()
+                    .next()
+                    .context("no scans yet — try `opensast scan .`")?,
+            };
+            let findings = store.findings(&scan_row.id).await?;
+            let plan = fixes::plan(&findings);
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "scan": scan_row.id,
+                        "upgrades": plan,
+                    }))?
+                );
+            } else {
+                print_fixes(&scan_row, &plan);
             }
         }
 
@@ -1148,6 +1188,16 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
         }
     }
 
+    let plan = fixes::plan(findings);
+    let fixable = plan.iter().filter(|u| u.to.is_some()).count();
+    if fixable > 0 {
+        let settled: usize = plan.iter().map(|u| u.fixes.len()).sum();
+        println!(
+            "\n{fixable} dependency upgrade(s) would fix {settled} of these: opensast fixes {}",
+            scan_row.id
+        );
+    }
+
     println!(
         "\nscan id: {}  (opensast report {})",
         scan_row.id, scan_row.id
@@ -1155,6 +1205,80 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
     if scan_row.status == ScanStatus::Error {
         println!("\x1b[31mthe scan did not complete cleanly\x1b[0m");
     }
+}
+
+fn print_fixes(scan_row: &model::Scan, plan: &[fixes::Upgrade]) {
+    if plan.is_empty() {
+        println!(
+            "no dependency findings with package data in scan {} ({})",
+            scan_row.id, scan_row.project
+        );
+        return;
+    }
+    let fixable: Vec<_> = plan.iter().filter(|u| u.to.is_some()).collect();
+    let settled: usize = fixable.iter().map(|u| u.fixes.len()).sum();
+    let open: usize = plan.iter().map(|u| u.unfixed.len()).sum();
+    println!(
+        "{} upgrade(s) fix {} advisor{} in {}{}\n",
+        fixable.len(),
+        settled,
+        if settled == 1 { "y" } else { "ies" },
+        scan_row.project,
+        if open > 0 {
+            format!(
+                " — {open} more {} no published fix",
+                if open == 1 { "has" } else { "have" }
+            )
+        } else {
+            String::new()
+        }
+    );
+    let name_w = plan
+        .iter()
+        .map(|u| u.package.len())
+        .max()
+        .unwrap_or(0)
+        .min(28);
+    let from_w = plan.iter().map(|u| u.from.len()).max().unwrap_or(0).min(16);
+    for u in &fixable {
+        let c = &u.counts;
+        let mut sev = vec![];
+        for (n, label) in [
+            (c.critical, "critical"),
+            (c.high, "high"),
+            (c.medium, "medium"),
+            (c.low, "low"),
+        ] {
+            if n > 0 {
+                sev.push(format!("{n} {label}"));
+            }
+        }
+        println!(
+            "  \x1b[1m{:<name_w$}\x1b[0m  {:<from_w$} → {:<12} fixes {:>3}  \x1b[2m({})  {}\x1b[0m",
+            u.package,
+            u.from,
+            u.to.as_deref().unwrap_or("?"),
+            u.fixes.len(),
+            sev.join(", "),
+            u.files.join(", "),
+        );
+    }
+    let stuck: Vec<_> = plan.iter().filter(|u| !u.unfixed.is_empty()).collect();
+    if !stuck.is_empty() {
+        println!("\nno fix published yet — check whether your code reaches these:");
+        for u in stuck {
+            println!(
+                "  {:<name_w$}  {:<from_w$}   {}",
+                u.package,
+                u.from,
+                u.unfixed.join(", ")
+            );
+        }
+    }
+    println!(
+        "\nVersions are the lowest that the engines report as fixing each advisory on your \
+         release line; check the changelog before a major-version jump."
+    );
 }
 
 /// Wraps a note to a readable width for the terminal.
@@ -1218,6 +1342,7 @@ mod tests {
             suppressed: false,
             category: model::Category::Code,
             deep_link: None,
+            package: None,
         };
         f.fingerprint = "cccc".into();
         let scan_row = model::Scan {

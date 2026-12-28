@@ -407,6 +407,7 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
                 if f.severity > existing.severity {
                     let loser = std::mem::replace(existing, f);
                     existing.also_reported_by = loser.also_reported_by;
+                    merge_package(existing, loser.package);
                     absorb(
                         existing,
                         loser.engine,
@@ -417,6 +418,7 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
                     );
                 } else {
                     let engine = f.engine;
+                    merge_package(existing, f.package);
                     absorb(
                         existing,
                         engine,
@@ -440,6 +442,25 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
     correlate_secrets(&mut out);
     sort_findings(&mut out);
     out
+}
+
+/// Trivy and OSV can each know fixes the other does not: keep the union, so
+/// the fix plan sees every branch either engine reported.
+fn merge_package(into: &mut Finding, other: Option<crate::model::Package>) {
+    let Some(other) = other else { return };
+    match &mut into.package {
+        None => into.package = Some(other),
+        Some(p) => {
+            for v in other.fixed {
+                if !p.fixed.contains(&v) {
+                    p.fixed.push(v);
+                }
+            }
+            if p.ecosystem.is_empty() {
+                p.ecosystem = other.ecosystem;
+            }
+        }
+    }
 }
 
 /// A total order: every tiebreak is resolved, so the same findings always come
@@ -678,6 +699,28 @@ mod tests {
     }
 
     #[test]
+    fn merged_dependency_rows_keep_every_fix_either_engine_knew() {
+        let mut a = f(EngineId::Trivy, Severity::High, "CVE-1");
+        a.category = Category::Dependency;
+        a.package = Some(crate::model::Package {
+            name: "django".into(),
+            version: "2.2.0".into(),
+            ecosystem: "pip".into(),
+            fixed: vec!["2.2.28".into()],
+        });
+        let mut b = a.clone();
+        b.engine = EngineId::Osv;
+        b.severity = Severity::Critical;
+        b.package.as_mut().unwrap().fixed = vec!["3.2.13".into()];
+        b.package.as_mut().unwrap().ecosystem = "PyPI".into();
+
+        let out = merge(vec![a, b]);
+        assert_eq!(out.len(), 1);
+        let p = out[0].package.as_ref().unwrap();
+        assert_eq!(p.fixed, vec!["3.2.13", "2.2.28"]);
+    }
+
+    #[test]
     fn merging_is_order_independent() {
         // The engines finish in whatever order they finish in, and findings
         // used to come out of a HashMap, so identical input could produce a
@@ -881,6 +924,7 @@ mod tests {
             suppressed: false,
             category: Category::Code,
             deep_link: None,
+            package: None,
         }
     }
 
