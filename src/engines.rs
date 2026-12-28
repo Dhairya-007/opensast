@@ -209,7 +209,7 @@ const BUNDLED_RULES_DIR: &str = "opensast";
 /// nothing to say about a server.
 /// Every pack `mobile_rule_packs` can choose, so offline preparation can
 /// fetch them all without knowing which trees will be scanned.
-pub const ALL_MOBILE_PACKS: &[&str] = &["p/mobsfscan", "p/kotlin", "p/swift", "p/react-native"];
+pub const ALL_MOBILE_PACKS: &[&str] = &["p/mobsfscan", "p/kotlin", "p/swift", "p/react"];
 
 fn mobile_rule_packs(mobile: &BTreeSet<Mobile>) -> Vec<&'static str> {
     let mut packs = vec![];
@@ -221,8 +221,13 @@ fn mobile_rule_packs(mobile: &BTreeSet<Mobile>) -> Vec<&'static str> {
         packs.push("p/mobsfscan");
         packs.push("p/swift");
     }
-    if mobile.contains(&Mobile::ReactNative) || mobile.contains(&Mobile::Flutter) {
-        packs.push("p/react-native");
+    // There is no `p/react-native` in the registry — asking for it made
+    // Semgrep fail outright on every React Native tree — and no Dart or
+    // Flutter pack at all. React Native gets `p/react`, which covers React's
+    // own sinks; its JavaScript is already covered by `p/security-audit`.
+    // Flutter's Android and iOS sides get the packs above.
+    if mobile.contains(&Mobile::ReactNative) {
+        packs.push("p/react");
     }
     packs.sort_unstable();
     packs.dedup();
@@ -1378,6 +1383,26 @@ mod tests {
             .env
             .iter()
             .any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "safe.directory"));
+    }
+
+    #[test]
+    fn every_mobile_pack_is_one_offline_preparation_fetches() {
+        let all: BTreeSet<Mobile> = [
+            Mobile::Android,
+            Mobile::Ios,
+            Mobile::ReactNative,
+            Mobile::Flutter,
+        ]
+        .into_iter()
+        .collect();
+        for pack in mobile_rule_packs(&all) {
+            assert!(
+                ALL_MOBILE_PACKS.contains(&pack),
+                "{pack} would be missing offline"
+            );
+        }
+        // The registry has no such pack; asking for it fails the whole run.
+        assert!(!ALL_MOBILE_PACKS.contains(&"p/react-native"));
     }
 
     #[test]
