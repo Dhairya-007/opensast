@@ -25,6 +25,7 @@ const CATS = [
   ['secret', 'Secrets'],
   ['dependency', 'Dependencies'],
   ['misconfig', 'Config'],
+  ['license', 'Licenses'],
   ['code', 'Code'],
 ];
 

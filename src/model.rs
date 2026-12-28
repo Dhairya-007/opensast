@@ -98,6 +98,8 @@ pub enum Category {
     Dependency,
     /// Insecure configuration rather than code.
     Misconfig,
+    /// A dependency under a license the project's policy does not allow.
+    License,
     /// Everything else: injection, traversal, weak crypto, and so on.
     #[default]
     Code,
@@ -109,6 +111,7 @@ impl Category {
             Category::Secret => "secret",
             Category::Dependency => "dependency",
             Category::Misconfig => "misconfig",
+            Category::License => "license",
             Category::Code => "code",
         }
     }
@@ -118,6 +121,7 @@ impl Category {
             "secret" => Category::Secret,
             "dependency" => Category::Dependency,
             "misconfig" => Category::Misconfig,
+            "license" => Category::License,
             _ => Category::Code,
         }
     }
@@ -206,6 +210,24 @@ impl Finding {
         }
         self.fingerprint = hex;
     }
+}
+
+/// A fingerprint for findings whose identity is not "a rule at a line": a
+/// license is about a package in a manifest, and two licenses ending in
+/// `-3.0-only` must not collapse into one because `normalize_rule` keeps only
+/// the last segment of a rule id.
+pub fn fingerprint_of(parts: &[&str]) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update(p.as_bytes());
+        h.update(b"\x00");
+    }
+    let digest = h.finalize();
+    let mut hex = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 /// Strip engine-specific prefixes so `javasecurity:S2076`, `java.lang.security.s2076`

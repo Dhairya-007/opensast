@@ -8,6 +8,7 @@ mod engines;
 mod explain;
 mod fixes;
 mod model;
+mod owasp;
 mod precommit;
 mod preflight;
 mod repo_config;
@@ -174,7 +175,8 @@ enum Command {
     /// Re-export a stored scan.
     Report {
         scan_id: String,
-        #[arg(long, value_parser = ["sarif", "html"], default_value = "html")]
+        /// `owasp` is a Markdown table of findings by OWASP Top 10 (2021) category.
+        #[arg(long, value_parser = ["sarif", "html", "owasp"], default_value = "html")]
         format: String,
         /// Write here instead of stdout.
         #[arg(long, short)]
@@ -546,6 +548,7 @@ async fn real_main() -> Result<()> {
             let findings = store.findings(&scan_id).await?;
             let body = match format.as_str() {
                 "sarif" => serde_json::to_string_pretty(&report::sarif(&scan_row, &findings))?,
+                "owasp" => owasp::markdown(&scan_row.project, &findings),
                 _ => report::html(&scan_row, &findings),
             };
             match out {

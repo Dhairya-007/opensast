@@ -18,6 +18,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **`opensast fixes`: what to upgrade, not just what is wrong.** Dependency findings become one line per package with the lowest version that fixes every advisory on it, the advisories it settles by severity, and the files that pin it. Backported fixes keep you on your release line (Django 2.2.0 → 2.2.28, not 4.0.4), the same version in two lockfiles is one line, and advisories with no published fix are listed separately rather than dropped. The scan summary points at it, the HTML report opens with an Upgrades table, and `scan --json` carries it as `upgrades`. Findings now carry the package as data (`package` in JSON and the database, migrated automatically) instead of only in the remediation sentence.
 
+- **License policy.** A `[licenses]` table with `deny` and `allow` patterns — SPDX globs, or `category:forbidden` / `restricted` / `reciprocal` for Trivy's classification — turns on Trivy's license scanner. A denied license is a `critical` finding in a new `license` category, with its own `[gate.license]` limits and a dashboard filter; a permitted one is not reported at all. Nothing is checked without a policy, since no default fits an AGPL project and a proprietary one alike.
+- **Findings by OWASP Top 10 (2021).** `opensast report <id> --format owasp` prints a Markdown table, and the HTML report carries the same one. Findings are placed by their engine's OWASP tag, then by CWE through the official 2021 mapping, then by kind (a vulnerable dependency is A06). Findings that map nowhere are counted, so the table cannot be read as covering everything.
+
 ### Changed
 
 - `--fail-on` now changes only the thresholds: category limits and `new_only` from the policy still apply.

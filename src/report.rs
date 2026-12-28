@@ -191,6 +191,8 @@ pub fn html(scan: &Scan, findings: &[Finding]) -> String {
         ));
     }
 
+    let upgrades = upgrades_section(findings);
+    let owasp = owasp_section(findings);
     format!(
         r#"<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8">
@@ -247,7 +249,7 @@ h2 {{ font-size:1.05rem; margin:2rem 0 .5rem; }}
   <div class="stat"><b>{low}</b><span>Low</span></div>
   <div class="stat"><b>{info}</b><span>Info</span></div>
 </div>
-{upgrades}{body}
+{upgrades}{owasp}{findings_h}{body}
 </main></body></html>"#,
         project = escape(&scan.project),
         total = c.total(),
@@ -259,7 +261,13 @@ h2 {{ font-size:1.05rem; margin:2rem 0 .5rem; }}
         } else {
             format!(" · {}", escape(&scan.languages.join(", ")))
         },
-        upgrades = upgrades_section(findings),
+        upgrades = upgrades,
+        owasp = owasp,
+        findings_h = if upgrades.is_empty() && owasp.is_empty() {
+            ""
+        } else {
+            "<h2>Findings</h2>"
+        },
         crit = c.critical,
         high = c.high,
         med = c.medium,
@@ -273,6 +281,41 @@ h2 {{ font-size:1.05rem; margin:2rem 0 .5rem; }}
                 "<table><thead><tr><th>Severity</th><th>Engine</th><th>Finding</th><th>Location</th></tr></thead><tbody>{rows}</tbody></table>"
             )
         },
+    )
+}
+
+/// Findings by OWASP Top 10 (2021) category. Only shown when something maps,
+/// so a clean report is not padded with ten rows of zeros.
+fn owasp_section(findings: &[Finding]) -> String {
+    let b = crate::owasp::breakdown(findings);
+    if b.rows.iter().all(|r| r.counts.total() == 0) {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for r in &b.rows {
+        let c = &r.counts;
+        let cell = |n: u32| {
+            if n == 0 {
+                "·".to_string()
+            } else {
+                n.to_string()
+            }
+        };
+        rows.push_str(&format!(
+            "<tr><td><code>{}</code> {}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><strong>{}</strong></td></tr>",
+            r.id,
+            escape(r.name),
+            cell(c.critical),
+            cell(c.high),
+            cell(c.medium),
+            cell(c.low),
+            cell(c.total()),
+        ));
+    }
+    format!(
+        "<h2>OWASP Top 10 (2021)</h2><p>From each engine's own OWASP tags, then the official CWE mapping, then the kind of finding. A finding can count in more than one row; {} map to none. An empty row means nothing was reported there, not that the category was proven absent.</p>\
+         <table class=\"upgrades\"><thead><tr><th>Category</th><th>Critical</th><th>High</th><th>Medium</th><th>Low</th><th>Total</th></tr></thead><tbody>{rows}</tbody></table>",
+        b.unmapped
     )
 }
 
@@ -300,7 +343,7 @@ fn upgrades_section(findings: &[Finding]) -> String {
     }
     format!(
         "<h2>Upgrades</h2><p>{n} upgrade{s} that fix the dependency findings below. Each version is the lowest the engines report as fixing every advisory on that package's release line.</p>\
-         <table class=\"upgrades\"><thead><tr><th>Worst</th><th>Package</th><th>Upgrade</th><th>Fixes</th><th>Where</th></tr></thead><tbody>{rows}</tbody></table><h2>Findings</h2>",
+         <table class=\"upgrades\"><thead><tr><th>Worst</th><th>Package</th><th>Upgrade</th><th>Fixes</th><th>Where</th></tr></thead><tbody>{rows}</tbody></table>",
         n = plan.len(),
         s = if plan.len() == 1 { "" } else { "s" },
     )
@@ -393,6 +436,28 @@ mod tests {
         assert!(!out.contains("<script>alert(1)</script>"));
         assert!(out.contains("&lt;script&gt;"));
         assert!(out.contains("Critical"));
+    }
+
+    #[test]
+    fn html_opens_with_upgrades_then_owasp_then_findings() {
+        let (scan, mut findings) = fixture();
+        let mut dep = findings[0].clone();
+        dep.fingerprint = "dep".into();
+        dep.category = crate::model::Category::Dependency;
+        dep.package = Some(crate::model::Package {
+            name: "django".into(),
+            version: "2.2.0".into(),
+            ecosystem: "pip".into(),
+            fixed: vec!["2.2.28".into()],
+        });
+        findings.push(dep);
+        let out = html(&scan, &findings);
+        let at = |needle: &str| out.find(needle).unwrap_or_else(|| panic!("no {needle}"));
+        assert!(at("<h2>Upgrades</h2>") < at("<h2>OWASP Top 10 (2021)</h2>"));
+        assert!(at("<h2>OWASP Top 10 (2021)</h2>") < at("<h2>Findings</h2>"));
+        assert!(out.contains("2.2.28"));
+        // A06 for the dependency, whatever else its tags say.
+        assert!(out.contains("<code>A06</code>"));
     }
 
     #[test]
