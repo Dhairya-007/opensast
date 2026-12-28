@@ -161,6 +161,8 @@ packages. A `requirements.txt` names no licenses, so nothing is reported for it.
 opensast report 643dab2bd805 --format owasp
 ```
 
+The output has this shape (the counts here are illustrative):
+
 ```
 | Category | Critical | High | Medium | Low | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
