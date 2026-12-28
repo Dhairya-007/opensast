@@ -240,9 +240,18 @@ enum Command {
         /// Explain one finding by fingerprint instead of the most severe ones.
         #[arg(long)]
         finding: Option<String>,
-        /// How many findings to explain, worst first.
-        #[arg(long, default_value_t = 1)]
-        limit: usize,
+        /// How many findings to explain, worst first. With --triage,
+        /// defaults to 20.
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Instead of explaining, give each finding a verdict — likely real,
+        /// needs context, likely false positive — with the reason, and list
+        /// them likely-real first.
+        #[arg(long)]
+        triage: bool,
+        /// With --triage, print the verdicts as JSON.
+        #[arg(long, requires = "triage")]
+        json: bool,
     },
     /// Show what each engine contributes.
     Engines,
@@ -982,7 +991,10 @@ async fn real_main() -> Result<()> {
             scan_id,
             finding,
             limit,
+            triage,
+            json,
         } => {
+            let limit = limit.unwrap_or(if triage { 20 } else { 1 });
             let Some(key) = explain::api_key() else {
                 anyhow::bail!(
                     "ANTHROPIC_API_KEY is not set.\n\n\
@@ -1011,6 +1023,67 @@ async fn real_main() -> Result<()> {
                 anyhow::bail!("no finding matching that fingerprint on scan {scan_id}");
             }
 
+            let client = explain::client(&key)?;
+
+            if triage {
+                // Said before anything is sent: this is the one feature that
+                // takes code off the machine, and triage sends a lot of it.
+                eprintln!(
+                    "sending {} finding(s) and the code each points at to the Anthropic API",
+                    chosen.len()
+                );
+                let rows =
+                    explain::triage_all(&client, chosen.into_iter().cloned().collect(), 4).await;
+                if json {
+                    let doc: Vec<_> = rows
+                        .iter()
+                        .map(|(f, r)| match r {
+                            Ok(t) => serde_json::json!({ "fingerprint": f.fingerprint, "severity": f.severity,
+                                "title": f.title, "file": f.file, "line": f.line, "triage": t }),
+                            Err(e) => serde_json::json!({ "fingerprint": f.fingerprint, "severity": f.severity,
+                                "title": f.title, "file": f.file, "line": f.line, "error": e }),
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&doc)?);
+                } else {
+                    let count = |v: explain::Verdict| {
+                        rows.iter()
+                            .filter(|(_, r)| r.as_ref().is_ok_and(|t| t.verdict == v))
+                            .count()
+                    };
+                    println!(
+                        "\n{} likely real · {} need context · {} likely false positive{}\n",
+                        count(explain::Verdict::LikelyReal),
+                        count(explain::Verdict::NeedsContext),
+                        count(explain::Verdict::LikelyFalsePositive),
+                        match rows.iter().filter(|(_, r)| r.is_err()).count() {
+                            0 => String::new(),
+                            n => format!(" · {n} could not be judged"),
+                        }
+                    );
+                    for (f, r) in &rows {
+                        let loc = if f.line > 0 {
+                            format!("{}:{}", f.file, f.line)
+                        } else {
+                            f.file.clone()
+                        };
+                        match r {
+                            Ok(t) => println!(
+                                "  \x1b[1m{:<22}\x1b[0m {:<8} {}\n  {:<22} {} \x1b[2m({} confidence)\x1b[0m\n  {:<22} \x1b[2m{}\x1b[0m\n",
+                                t.verdict.label(), f.severity.as_str(), truncate(&f.title, 80),
+                                "", t.reason, t.confidence, "", loc
+                            ),
+                            Err(e) => println!(
+                                "  \x1b[2m{:<22}\x1b[0m {:<8} {}\n  {:<22} \x1b[2m{}\x1b[0m\n",
+                                "not judged", f.severity.as_str(), truncate(&f.title, 80), "", e
+                            ),
+                        }
+                    }
+                    println!("A verdict is a starting point for review, not a suppression: accept a finding in .opensast-ignore.");
+                }
+                return Ok(());
+            }
+
             for (i, f) in chosen.iter().enumerate() {
                 if i > 0 {
                     println!("\n{}\n", "─".repeat(72));
@@ -1023,7 +1096,7 @@ async fn real_main() -> Result<()> {
                     f.line,
                     f.rule_id
                 );
-                match explain::explain(&key, f).await {
+                match explain::explain(&client, f).await {
                     Ok(text) => println!("{text}"),
                     Err(e) => eprintln!("could not explain this one: {e}"),
                 }

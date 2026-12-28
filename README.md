@@ -163,6 +163,32 @@ An image that is not local is pulled first. The reference is checked before it
 reaches docker, so `--image=-v/:/host` is refused rather than passed on as an
 option.
 
+### Triage with Claude
+
+On a codebase with a backlog, the first question is which findings are real.
+`--triage` asks Claude for a verdict on each of the worst findings, with the
+one thing in the code that decided it, and lists the likely-real ones first.
+The summary line looks like this (counts illustrative):
+
+```console
+$ opensast explain 643dab2bd805 --triage --limit 20
+sending 20 finding(s) and the code each points at to the Anthropic API
+
+7 likely real · 9 need context · 4 likely false positive
+```
+
+Each verdict is a structured reply checked against a schema, so a malformed
+answer is an error, not a guess; a finding whose request fails is listed as
+not judged rather than dropped. `--json` gives the same as data. A verdict is a
+starting point for review, never a suppression: accepting a finding is still
+a line in `.opensast-ignore` that someone commits.
+
+Like `explain`, it is off unless `ANTHROPIC_API_KEY` is set, and it says how
+many findings it is about to send before it sends them. Requests use Claude
+Opus 5.5 at low effort through the official Anthropic SDK, with the server-side
+refusal fallback on: a request the model declines is answered by another
+model instead of failing.
+
 ### Licenses your project cannot ship
 
 A dependency under a license the project cannot accept is as much a blocker as
@@ -331,7 +357,7 @@ a machine where that matters.
 for x86_64 and ARM Linux and both macOS architectures. Each tarball ships a
 `.sha256` beside it.
 
-**From source** — needs Rust 1.89+:
+**From source** — needs Rust 1.94.1+:
 
 ```bash
 git clone https://github.com/Dhairya-007/opensast
@@ -381,6 +407,7 @@ the analysis token, in `.opensast/config.json` (mode 600).
 | `opensast report <id> --format sarif\|html\|markdown\|owasp` | Re-export a stored scan; `markdown` is the PR summary, `owasp` a table by OWASP Top 10 category |
 | `opensast sbom <path> [--format cyclonedx\|spdx]` | Write a bill of materials |
 | `opensast explain <scan-id>` | Ask Claude what the worst findings mean and how to fix them (needs `ANTHROPIC_API_KEY`) |
+| `opensast explain <scan-id> --triage` | Give the worst 20 findings a verdict — likely real, needs context, likely false positive — with the reason, likely-real first |
 | `opensast engines` | Show what each engine contributes |
 | `opensast languages` | Show what can be said about each language, and where it is thinner |
 | `opensast precommit` | Check staged content for secrets. Exits 1 to block a commit |
