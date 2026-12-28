@@ -290,6 +290,7 @@ pub async fn prepare(cfg: &Config, state_dir: &Path, tree: Option<&Path>) -> Res
     let parent = std::env::temp_dir().join(format!("opensast-offline-{}", std::process::id()));
     crate::docker::private_dir(&parent)?;
     let scratch = parent.join("out");
+    crate::docker::analyzer_writable(&scratch)?;
     for which in ["--download-db-only", "--download-java-db-only"] {
         println!("downloading Trivy database ({which})");
         let out = docker::run_scanner(ContainerRun {
