@@ -1098,8 +1098,11 @@ async function loadTrend() {
   const key = state.projectKey;
   if (!key) return;
   let points = [];
+  let fix = null;
   try {
-    points = (await api(`/api/projects/${encodeURIComponent(key)}/trend`)).points || [];
+    const d = await api(`/api/projects/${encodeURIComponent(key)}/trend`);
+    points = d.points || [];
+    fix = d.fix || null;
   } catch { /* shown as the empty state below */ }
 
   const tiles = $('tr-tiles');
@@ -1134,9 +1137,44 @@ async function loadTrend() {
     counts: p.counts, started_at: p.started_at, project: state.projectKey, status: p.status, id: p.id,
   })), (s) => { setTab('findings'); go(`#/scan/${s.id}`); });
 
+  renderFixTable(fix);
+
   deltaChart($('tr-delta'), points.slice(1).map((p) => ({
     at: p.started_at, added: p.added, fixed: p.fixed,
   })));
+}
+
+/** Days, said the way a person would: "under a day", "3 days", "5 weeks". */
+function inDays(d) {
+  if (d === null || d === undefined) return '\u2014';
+  if (d < 1) return 'under a day';
+  if (d < 14) return `${Math.round(d)} day${Math.round(d) === 1 ? '' : 's'}`;
+  if (d < 90) return `${Math.round(d / 7)} weeks`;
+  return `${Math.round(d / 30)} months`;
+}
+
+/** Median time to fix and the oldest still open, per severity. */
+function renderFixTable(fix) {
+  const tbl = $('tr-fix');
+  tbl.replaceChildren();
+  const rows = (fix?.by_severity || []).filter((r) => r.fixed || r.open);
+  $('tr-fix-card').hidden = !rows.length;
+  if (!rows.length) return;
+  const head = document.createElement('thead');
+  head.append(trow(['Severity', 'Fixed', 'Median time to fix', 'Still open', 'Oldest open'], true));
+  const body = document.createElement('tbody');
+  for (const r of rows) {
+    const tr = trow([r.severity, r.fixed, inDays(r.median_days_to_fix), r.open, inDays(r.oldest_open_days)]);
+    tr.cells[0].className = 'name';
+    tr.cells[1].className = 'num';
+    tr.cells[3].className = 'num';
+    if (r.severity === 'critical' && r.open) tr.cells[4].className = 'pill-crit';
+    body.append(tr);
+  }
+  tbl.append(head, body);
+  alignHeads(tbl);
+  $('tr-fix-note').textContent = 'From the scan a finding first appeared in to the first scan without it.' +
+    (fix.skipped_incomplete ? ` ${fix.skipped_incomplete} scan${fix.skipped_incomplete === 1 ? '' : 's'} with a failed engine left out: a finding missing from one was not fixed, it was not looked for.` : '');
 }
 
 // ---------------------------------------------------------- sonar panel --
