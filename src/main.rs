@@ -7,6 +7,7 @@ mod docker;
 mod engines;
 mod explain;
 mod fixes;
+mod image;
 mod model;
 mod owasp;
 mod precommit;
@@ -168,6 +169,17 @@ enum Command {
         /// Implies --new-only.
         #[arg(long, value_name = "SCAN_ID|FILE")]
         baseline: Option<String>,
+        /// Also scan this built image, e.g. `app:1.2`. Findings are linked to
+        /// the Dockerfile line that installed each package where it can tell.
+        #[arg(long, value_name = "REF")]
+        image: Option<String>,
+        /// The Dockerfile that built --image, relative to the scanned tree.
+        /// Defaults to `Dockerfile`.
+        #[arg(long, requires = "image")]
+        dockerfile: Option<PathBuf>,
+        /// Scan only --image, not the source tree's engines.
+        #[arg(long, requires = "image")]
+        image_only: bool,
         /// Print the result as JSON instead of a human summary.
         #[arg(long)]
         json: bool,
@@ -410,6 +422,9 @@ async fn real_main() -> Result<()> {
             no_gate,
             new_only,
             baseline,
+            image,
+            dockerfile,
+            image_only,
             json,
         } => {
             let store = Store::open(&dir)?;
@@ -440,20 +455,32 @@ async fn real_main() -> Result<()> {
                     .map(|n| n.to_string_lossy().to_string())
                     .unwrap_or_else(|| "project".into())
             });
-            let ids = resolve_engines(chosen.as_deref(), &cfg)?;
+            let ids = if image_only {
+                vec![]
+            } else {
+                resolve_engines(chosen.as_deref(), &cfg)?
+            };
+            if let Some(r) = &image {
+                image::validate_ref(r)?;
+            }
 
             if !json {
                 if let Some(p) = &policy {
                     println!("policy from {}", p.display());
                 }
-                println!(
-                    "scanning {} with {}",
-                    canonical.display(),
-                    ids.iter()
-                        .map(|e| e.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
+                if !ids.is_empty() {
+                    println!(
+                        "scanning {} with {}",
+                        canonical.display(),
+                        ids.iter()
+                            .map(|e| e.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    );
+                }
+                if let Some(r) = &image {
+                    println!("scanning image {r} with trivy");
+                }
             }
 
             let req = ScanRequest {
@@ -461,6 +488,10 @@ async fn real_main() -> Result<()> {
                 path: canonical,
                 engines: ids,
                 baseline,
+                image: image.map(|reference| scan::ImageTarget {
+                    reference,
+                    dockerfile,
+                }),
             };
             let record = scan::new_scan(&req);
             let scan_id = record.id.clone();
