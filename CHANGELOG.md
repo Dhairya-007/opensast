@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **An engine that fails now fails the gate.** Until now only a scan where *every* engine failed was an error, so one broken engine let the gate pass on whatever the others found — which is how SonarQube analysed nothing from 0.2.0 to 0.2.2 without a single red build. The summary prints the failure in red rather than as a yellow "note", `--json` lists it under `gate.failed_engines`, and the dashboard reads "gate failed — incomplete".
+- A SonarQube that was never set up is skipped, not failed: no analysis token means `opensast up` never ran, which is the documented way to use the six other engines in a CI runner. A token with no server behind it is still a failure. `opensast scan .` therefore works in CI without `--engines`.
+
+### Fixed
+
+- `opensast engines` and the scan summary misaligned the `trufflehog` row, whose name is one character wider than the column.
+- Documentation that still described three or four engines: the CI example (which also compiled from source instead of using the release binary), the pipeline diagram, the severity section, the contributing note and the trademark notice. The CLI table now lists `setup`, `pull` and `explain`, and the pre-commit example no longer pins `v0.1.0`.
+
 ## [0.2.3] — 2026-12-20
 
 ### Fixed
