@@ -15,7 +15,7 @@ anyhow = "1"
 axum = "0.8"
 # chrono is flagged unmaintained (RUSTSEC-2026-0543); `time` covers the two
 # timestamps this needs.
-time = { version = "0.3", features = ["formatting", "macros"] }
+time = { version = "0.3", features = ["formatting", "macros", "parsing"] }
 clap = { version = "4", features = ["derive", "env"] }
 include_dir = "0.7"
 mime_guess = "2"

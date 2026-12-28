@@ -187,7 +187,7 @@ pub async fn scan(
             .await
             .with_context(|| format!("{reference} is not local and could not be pulled"))?;
     }
-    std::fs::create_dir_all(out_dir)?;
+    crate::docker::analyzer_writable(out_dir)?;
     let tar = out_dir.join("image.tar");
     let saved = docker::docker(&[
         "save".into(),
@@ -200,30 +200,51 @@ pub async fn scan(
         bail!("docker save {reference} failed: {}", saved.stderr.trim());
     }
 
-    docker::pull(&cfg.images.trivy).await?;
+    let mut args: Vec<String> = vec![
+        "image".into(),
+        "--input".into(),
+        "/out/image.tar".into(),
+        "--scanners".into(),
+        "vuln".into(),
+        "--format".into(),
+        "json".into(),
+        "--output".into(),
+        "/out/trivy-image.json".into(),
+        "--quiet".into(),
+        "--exit-code".into(),
+        "0".into(),
+    ];
+    // Offline, the database comes from the prepared copy and nothing is fetched.
+    let (network, cache, mounts) = match &cfg.offline {
+        Some(off) => {
+            for (k, f) in crate::offline::trivy_flags().into_iter().enumerate() {
+                args.insert(1 + k, f);
+            }
+            (
+                None,
+                format!("{}/trivy", crate::offline::MOUNT),
+                vec![(
+                    off.join("trivy"),
+                    format!("{}/trivy", crate::offline::MOUNT),
+                )],
+            )
+        }
+        // Needs to fetch its vulnerability database.
+        None => (Some("bridge"), "/out/.trivy-cache".to_string(), vec![]),
+    };
+    if cfg.offline.is_none() {
+        docker::pull(&cfg.images.trivy).await?;
+    }
     let out = docker::run_scanner(ContainerRun {
         image: &cfg.images.trivy,
         // The analyzer sees the tarball and nothing of the source tree.
         source: out_dir,
         out_dir,
-        args: vec![
-            "image".into(),
-            "--input".into(),
-            "/out/image.tar".into(),
-            "--scanners".into(),
-            "vuln".into(),
-            "--format".into(),
-            "json".into(),
-            "--output".into(),
-            "/out/trivy-image.json".into(),
-            "--quiet".into(),
-            "--exit-code".into(),
-            "0".into(),
-        ],
-        // Needs to fetch its vulnerability database.
-        network: Some("bridge"),
-        env: vec![("TRIVY_CACHE_DIR".into(), "/out/.trivy-cache".into())],
+        args,
+        network,
+        env: vec![("TRIVY_CACHE_DIR".into(), cache)],
         secret_env: vec![],
+        mounts,
     })
     .await?;
     // The tarball is the size of the image; it has served its purpose.

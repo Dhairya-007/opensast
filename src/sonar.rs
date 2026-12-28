@@ -494,6 +494,7 @@ impl Sonar {
             // where `ps auxww` and a world-readable /proc/<pid>/cmdline expose
             // it to every other user on the machine.
             secret_env: vec![("SONAR_TOKEN".to_string(), token.clone())],
+            mounts: vec![],
         })
         .await?;
 
