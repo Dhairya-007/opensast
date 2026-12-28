@@ -396,6 +396,7 @@ opensast scan . --new-only                   # count only what earlier scans had
 opensast scan . --baseline main.json         # ...or what a given scan / --json / SARIF had not
 opensast scan . --json                       # machine-readable output
 opensast scan . --markdown summary.md        # summary for a PR or job page
+opensast scan . --jobs 4                     # run up to four engines at once
 ```
 
 ```bash

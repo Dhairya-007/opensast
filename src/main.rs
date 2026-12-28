@@ -185,6 +185,10 @@ enum Command {
         /// Scan only --image, not the source tree's engines.
         #[arg(long, requires = "image")]
         image_only: bool,
+        /// Run up to this many engines at once. Defaults to `jobs` in the
+        /// config, which defaults to 1.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=16))]
+        jobs: Option<u16>,
         /// Print the result as JSON instead of a human summary.
         #[arg(long)]
         json: bool,
@@ -431,8 +435,12 @@ async fn real_main() -> Result<()> {
             image,
             dockerfile,
             image_only,
+            jobs,
             json,
         } => {
+            if let Some(n) = jobs {
+                cfg.jobs = n as usize;
+            }
             let store = Store::open(&dir)?;
             let canonical = path
                 .canonicalize()

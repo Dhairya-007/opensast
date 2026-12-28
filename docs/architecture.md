@@ -13,7 +13,7 @@ opensast scan ~/code/api
    │                    .git, is it an Android/iOS/Flutter/React Native app,
    │                    does it ship its own rules in .opensast/rules?
    │
-   ├── 2. analyze       one container per engine, in sequence
+   ├── 2. analyze       one container per engine, `jobs` at a time (default 1)
    │       ├─ SonarQube   scanner container → server → wait on the CE task → read API
    │       ├─ Semgrep     taint rules, mobile packs,  (needs network: rule packs)
    │       │              repo rules from .opensast/rules, and rules OpenSAST
@@ -42,9 +42,14 @@ its own toolchain. Requiring users to install Python, Go and a JRE correctly is
 the fastest way to make a tool unusable. The cost is a Docker dependency and a
 slow first run.
 
-**Sequential, not parallel.** Four analyzers running at once on a laptop
-saturates I/O and makes everything slower, and SonarQube alone wants 2 GB. The
-per-engine timeout exists so one hung analyzer cannot strand the scan.
+**Sequential by default, parallel on request.** Seven analyzers running at once
+on a laptop saturate I/O and make everything slower, and SonarQube alone wants
+2 GB, so `jobs` defaults to 1. A CI runner with cores to spare can raise it
+(`--jobs 4`). Either way engines start in the same order — the permit is taken
+before each task is spawned — each gets its own `/out` subdirectory, and the
+merge sorts before it correlates, so the result does not depend on which
+finished first. The per-engine timeout exists so one hung analyzer cannot
+strand the scan.
 
 **SQLite, not Postgres.** The data is small and single-writer. The one real
 requirement is that the dashboard can read while a scan writes, which WAL mode
