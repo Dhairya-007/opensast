@@ -956,3 +956,11 @@ dialog::backdrop { background: rgb(8 11 18 / 55%); }
   white-space: pre-wrap;
   word-break: break-all;
 }
+
+/* The finding's location, first in the meta row and set apart from the
+   engine and rule beside it. */
+.cp-meta .cp-loc {
+  color: var(--ink);
+  font-weight: 600;
+  word-break: break-all;
+}

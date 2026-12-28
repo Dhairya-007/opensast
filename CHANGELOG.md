@@ -41,6 +41,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- **The dashboard did not show where a finding is.** The location appeared only in the code viewer's header, and for a finding with no line number — every dependency CVE, license finding and many infrastructure findings — the viewer was hidden unless the engine had sent a snippet, so the pane named no file at all. The location now heads the pane for every finding, and a line-less finding on a manifest opens the file at the line naming its package (`Django==2.2.0` in `requirements.txt`, the `node_modules/lodash` entry in `package-lock.json`). Findings inside a scanned image say so instead of failing to open a file that is not in the tree.
 - OSV's fix advice took the first `fixed` event anywhere in the advisory, which could belong to a different package in the same record or to an older release line than the one installed. It now reads only this package's ranges and names the fix above the installed version. Trivy's advice, given a list like "2.2.28, 3.2.13, 4.0.4", names the one for your branch instead of repeating the list.
 - `--fail-on` accepted any string and treated an unrecognised one as `info`, so `--fail-on hgih` failed every build on informational findings. It now names the valid levels and stops.
 - `opensast engines` and the scan summary misaligned the `trufflehog` row, whose name is one character wider than the column.
