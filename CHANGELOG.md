@@ -33,8 +33,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **The dashboard API needs an access token.** It mounts any host path it is given into a container, and loopback-only was never enough: any web page can send requests to `127.0.0.1`, and a DNS-rebinding page can read the answers. `opensast serve` now prints a link ending in `#token=…`; the dashboard trades the token for an `HttpOnly`, `SameSite=Strict` session cookie and drops it from the address bar, and scripts send `Authorization: Bearer`. The token is kept in the 0600 `config.json`, or set with `OPENSAST_TOKEN`. The dashboard's files and `/api/health` stay open, so the container healthcheck is unchanged.
 
+- **Link to one finding.** `#/scan/<id>/<fingerprint>` opens the dashboard on that finding, and a `&token=…` beside a route keeps the route instead of dropping it.
+
 ### Changed
 
+- **A refreshed dashboard**, after the Vercel analysis in [awesome-design-md](https://github.com/voltagent/awesome-design-md): a neutral surface ladder held by hairlines, ink-filled primary actions, one 6 px radius and 32 px height for every control, stacked soft shadows instead of heavy borders, weight 600 as the ceiling with tighter heading tracking, and mono kept for paths, rule ids and table headers. OpenSAST keeps its own mark, accent and severity colours, both themes are covered, and no web fonts are loaded. Numeric table headers now sit over their numbers.
 - `--fail-on` now changes only the thresholds: category limits and `new_only` from the policy still apply.
 - **An engine that fails now fails the gate.** Until now only a scan where *every* engine failed was an error, so one broken engine let the gate pass on whatever the others found — which is how SonarQube analysed nothing from 0.2.0 to 0.2.2 without a single red build. The summary prints the failure in red rather than as a yellow "note", `--json` lists it under `gate.failed_engines`, and the dashboard reads "gate failed — incomplete".
 - A SonarQube that was never set up is skipped, not failed: no analysis token means `opensast up` never ran, which is the documented way to use the six other engines in a CI runner. A token with no server behind it is still a failure. `opensast scan .` therefore works in CI without `--engines`.
