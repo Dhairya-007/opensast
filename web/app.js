@@ -374,6 +374,9 @@ function stackedScanChart(host, scans, onPick) {
   const order = ['info', 'low', 'medium', 'high', 'critical'];
   const totals = scans.map((s) => totalOf(s.counts));
   const peak = totals.indexOf(Math.max(...totals));
+  const labels = scanLabels(scans.map((s) => s.started_at));
+  // A label with a time in it is wider, so it needs more room before thinning.
+  const labelGap = labels.some((l) => l.includes(',')) ? 96 : 56;
 
   responsiveChart(host, (W) => {
     const H = 248;
@@ -384,7 +387,7 @@ function stackedScanChart(host, scans, onPick) {
     const band = plotW / scans.length;
     // Thin marks: never wider than 24 px, and never the whole slot.
     const barW = Math.max(6, Math.min(24, band * 0.56));
-    const step = labelStep(band);
+    const step = labelStep(band, labelGap);
 
     const svg = sv('svg', {
       class: 'chart', width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img',
@@ -425,21 +428,21 @@ function stackedScanChart(host, scans, onPick) {
       }
       if ((scans.length - 1 - i) % step === 0) {
         const label = sv('text', { class: 'axis-text', x: x + barW / 2, y: H - pad.b + 19, 'text-anchor': 'middle' });
-        label.textContent = shortDate(s.started_at);
+        label.textContent = labels[i];
         svg.append(label);
       }
 
       // The hit target is the whole band, bigger than the bar.
       const hit = sv('rect', {
         class: 'bar-hit', x: pad.l + band * i, y: pad.t, width: band, height: plotH,
-        tabindex: 0, role: 'button', 'aria-label': `${s.project}, ${shortDate(s.started_at)}: ${total} findings`,
+        tabindex: 0, role: 'button', 'aria-label': `${s.project}, ${labels[i]}: ${total} findings`,
       });
       const lift = sv('rect', { class: 'bar-outline', x: pad.l + band * i + 1, y: pad.t, width: band - 2, height: plotH, rx: 4 });
       const rows = ['critical', 'high', 'medium', 'low', 'info']
         .filter((k) => s.counts[k])
         .map((k) => [k, s.counts[k], sevColor(k)]);
       const show = (ev) => showTip(
-        tipTable(`${s.project} · ${shortDate(s.started_at)}`,
+        tipTable(`${s.project} · ${labels[i]}`,
           rows.length ? rows : [['no findings', 0, null]],
           s.status === 'error' ? 'Scan did not finish' : null),
         ev);
@@ -464,9 +467,9 @@ function stackedScanChart(host, scans, onPick) {
   host.append(chartLegend(['critical', 'high', 'medium', 'low', 'info'].map((k) => [k, sevColor(k)])));
   host.append(chartTable(
     ['Scan', 'Project', 'Critical', 'High', 'Medium', 'Low', 'Info', 'Total'],
-    [...scans].reverse().map((s) => [shortDate(s.started_at), s.project,
+    scans.map((s, i) => [labels[i], s.project,
       s.counts.critical || 0, s.counts.high || 0, s.counts.medium || 0,
-      s.counts.low || 0, s.counts.info || 0, totalOf(s.counts)]),
+      s.counts.low || 0, s.counts.info || 0, totalOf(s.counts)]).reverse(),
   ));
 }
 
@@ -481,6 +484,8 @@ function deltaChart(host, points) {
       'Two scans of this project are needed before anything can be compared.'));
     return;
   }
+  const labels = scanLabels(points.map((p) => p.at));
+  const labelGap = labels.some((l) => l.includes(',')) ? 96 : 56;
   responsiveChart(host, (W) => {
     const H = 210;
     const pad = { t: 18, r: 12, b: 30, l: 40 };
@@ -491,7 +496,7 @@ function deltaChart(host, points) {
     const half = plotH / 2;
     const band = plotW / points.length;
     const barW = Math.max(5, Math.min(24, band * 0.28));
-    const step = labelStep(band);
+    const step = labelStep(band, labelGap);
 
     const svg = sv('svg', {
       class: 'chart', width: W, height: H, viewBox: `0 0 ${W} ${H}`, role: 'img',
@@ -513,15 +518,15 @@ function deltaChart(host, points) {
       if (p.fixed) svg.append(sv('path', { d: columnPath(cx + 1, mid + 1, barW, Math.max(1, fh - 1), 4, false), fill: 'var(--ok)' }));
       if ((points.length - 1 - i) % step === 0) {
         const label = sv('text', { class: 'axis-text', x: cx, y: H - pad.b + 19, 'text-anchor': 'middle' });
-        label.textContent = shortDate(p.at);
+        label.textContent = labels[i];
         svg.append(label);
       }
       const hit = sv('rect', {
         class: 'bar-hit', x: pad.l + band * i, y: pad.t, width: band, height: plotH,
-        tabindex: 0, 'aria-label': `${shortDate(p.at)}: ${p.added} introduced, ${p.fixed} resolved`,
+        tabindex: 0, 'aria-label': `${labels[i]}: ${p.added} introduced, ${p.fixed} resolved`,
       });
       const lift = sv('rect', { class: 'bar-outline', x: pad.l + band * i + 1, y: pad.t, width: band - 2, height: plotH, rx: 4 });
-      const show = (ev) => showTip(tipTable(shortDate(p.at), [
+      const show = (ev) => showTip(tipTable(labels[i], [
         ['introduced', p.added, 'var(--c-high)'],
         ['resolved', p.fixed, 'var(--ok)'],
       ]), ev);
@@ -538,13 +543,27 @@ function deltaChart(host, points) {
   });
   host.append(chartLegend([['introduced', 'var(--c-high)'], ['resolved', 'var(--ok)']]));
   host.append(chartTable(['Scan', 'Introduced', 'Resolved'],
-    [...points].reverse().map((p) => [shortDate(p.at), p.added, p.fixed])));
+    points.map((p, i) => [labels[i], p.added, p.fixed]).reverse()));
 }
 
 function shortDate(iso) {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
   return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+/**
+ * Labels for a chart's scans: the date, and the time as well wherever two
+ * scans share a day, so two bars never carry the same label.
+ */
+function scanLabels(isos) {
+  const days = isos.map(shortDate);
+  const twice = new Set(days.filter((d, i) => days.indexOf(d) !== i));
+  return isos.map((iso, i) => {
+    if (!twice.has(days[i])) return days[i];
+    const t = new Date(iso).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' });
+    return `${days[i]}, ${t}`;
+  });
 }
 
 // ----------------------------------------------------------- data loads --
@@ -1123,7 +1142,7 @@ async function loadTrend() {
     tiles.append(
       tile(totalOf(last.counts), 'Findings now', `latest scan · ${ago(last.started_at)}`),
       tile(last.counts.critical || 0, 'Critical now', 'latest scan', last.counts.critical ? 'crit' : 'good'),
-      tile(prev ? (delta > 0 ? `+${delta}` : String(delta)) : '—', 'Change', prev ? 'since the previous scan' : 'needs two scans',
+      tile(prev ? (delta > 0 ? `+${delta}` : delta < 0 ? `\u2212${-delta}` : '0') : '—', 'Change', prev ? 'since the previous scan' : 'needs two scans',
         !prev ? 'muted' : (delta > 0 ? 'crit' : (delta < 0 ? 'good' : 'muted'))),
       tile(prev ? last.fixed : '—', 'Resolved', prev ? 'since the previous scan' : 'needs two scans',
         prev && last.fixed ? 'good' : 'muted'),
