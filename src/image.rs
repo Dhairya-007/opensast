@@ -187,7 +187,7 @@ pub async fn scan(
             .await
             .with_context(|| format!("{reference} is not local and could not be pulled"))?;
     }
-    std::fs::create_dir_all(out_dir)?;
+    crate::docker::analyzer_writable(out_dir)?;
     let tar = out_dir.join("image.tar");
     let saved = docker::docker(&[
         "save".into(),

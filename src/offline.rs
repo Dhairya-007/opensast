@@ -249,6 +249,9 @@ pub fn freshness_note(offline: &Path) -> Option<String> {
 /// OSV keeps one database per ecosystem and only fetches those it sees.
 pub async fn prepare(cfg: &Config, state_dir: &Path, tree: Option<&Path>) -> Result<Manifest> {
     let offline = dir(state_dir);
+    // The databases inside are opened to the analyzers when mounted; this
+    // directory keeps other users on the host out of them.
+    crate::docker::private_dir(&offline)?;
     for sub in ["semgrep", "trivy", "osv"] {
         std::fs::create_dir_all(offline.join(sub))?;
     }
@@ -295,8 +298,9 @@ pub async fn prepare(cfg: &Config, state_dir: &Path, tree: Option<&Path>) -> Res
     }
 
     // 3. Trivy's vulnerability and Java databases.
-    let scratch = std::env::temp_dir().join(format!("opensast-offline-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch)?;
+    let parent = std::env::temp_dir().join(format!("opensast-offline-{}", std::process::id()));
+    crate::docker::private_dir(&parent)?;
+    let scratch = parent.join("out");
     for which in ["--download-db-only", "--download-java-db-only"] {
         println!("downloading Trivy database ({which})");
         let out = docker::run_scanner(ContainerRun {
@@ -361,7 +365,7 @@ pub async fn prepare(cfg: &Config, state_dir: &Path, tree: Option<&Path>) -> Res
         }
     }
     manifest.osv_ecosystems = osv_ecosystems(&offline);
-    let _ = std::fs::remove_dir_all(&scratch);
+    let _ = std::fs::remove_dir_all(&parent);
 
     manifest.prepared_at = crate::now();
     manifest.save(&offline)?;

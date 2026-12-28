@@ -218,7 +218,9 @@ pub async fn run(
 
     // Per-scan scratch space for scanner reports and caches.
     let out_dir = std::env::temp_dir().join(format!("opensast-{scan_id}"));
-    std::fs::create_dir_all(&out_dir)?;
+    // Private: the engine directories inside it are opened to the analyzers
+    // (see docker::analyzer_writable), so this one must keep everyone else out.
+    docker::private_dir(&out_dir)?;
 
     let mut all: Vec<Finding> = vec![];
     let mut failures: Vec<String> = vec![];

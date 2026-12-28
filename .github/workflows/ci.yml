@@ -112,10 +112,10 @@ jobs:
           engines: semgrep,gitleaks,trivy,osv,checkov,trufflehog
           sarif: fixture.sarif
 
+      # The action's outputs are empty when its scan step fails, which it does
+      # here by design, so the result is read from where the action writes it.
       - name: Every engine finished, and the ones that should find something did
-        env:
-          RESULT: ${{ steps.scan.outputs.json }}
-        run: python3 .github/check_engines.py "$RESULT" online
+        run: python3 .github/check_engines.py "$RUNNER_TEMP/opensast.json" online
 
       - name: The action wrote SARIF and a summary
         run: |
@@ -132,6 +132,4 @@ jobs:
           opensast scan testdata/vulnerable --offline \
             --engines semgrep,gitleaks,trivy,osv,checkov,trufflehog \
             --json --no-gate > "$RUNNER_TEMP/offline.json"
-          python3 .github/check_engines.py "$RUNNER_TEMP/offline.json" offline "$RESULT"
-        env:
-          RESULT: ${{ steps.scan.outputs.json }}
+          python3 .github/check_engines.py "$RUNNER_TEMP/offline.json" offline "$RUNNER_TEMP/opensast.json"
