@@ -1,0 +1,131 @@
+name: OpenSAST
+description: >-
+  Run Semgrep, gitleaks, Trufflehog, Trivy, OSV-Scanner and Checkov (and
+  SonarQube, if you have a server) as one deduplicated scan with one quality
+  gate. Writes SARIF and a job summary.
+author: Dhairya-007
+branding:
+  icon: shield
+  color: blue
+
+inputs:
+  path:
+    description: Directory to scan, relative to the workspace.
+    default: "."
+  version:
+    description: >-
+      Release to install, e.g. v0.3.0. Defaults to the release this action is
+      pinned to when the ref is a release tag, and the latest release otherwise.
+    default: ""
+  from-source:
+    description: >-
+      Build OpenSAST from this action's own checkout with cargo instead of
+      downloading a release. Slower; for testing a branch, or a platform with
+      no published binary. "true" or "false".
+    default: "false"
+  fail-on:
+    description: Fail at this severity and above (critical, high, medium, low). Overrides the policy's thresholds.
+    default: ""
+  new-only:
+    description: Count only findings that are new against the baseline. "true" or "false".
+    default: "false"
+  baseline:
+    description: A `scan --json` or SARIF file from the main branch to compare against. Implies new-only.
+    default: ""
+  engines:
+    description: Comma-separated subset of engines. Defaults to the policy, then to all of them.
+    default: ""
+  image:
+    description: A built image to scan as well, e.g. app:latest.
+    default: ""
+  sarif:
+    description: Where to write the SARIF report.
+    default: opensast.sarif
+  summary:
+    description: Append the Markdown summary to the job summary. "true" or "false".
+    default: "true"
+
+outputs:
+  sarif:
+    description: Path of the SARIF report.
+    value: ${{ steps.scan.outputs.sarif }}
+  passed:
+    description: '"true" when the quality gate passed.'
+    value: ${{ steps.scan.outputs.passed }}
+  json:
+    description: Path of the full `scan --json` result, usable as a later run's baseline.
+    value: ${{ steps.scan.outputs.json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install OpenSAST
+      shell: bash
+      # Inputs reach the script through the environment, never through
+      # `${{ }}` inside `run:`. Interpolated, an input is pasted into the
+      # script text before bash sees it, and a crafted value becomes code.
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_FROM_SOURCE: ${{ inputs.from-source }}
+        ACTION_REF: ${{ github.action_ref }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: |
+        set -euo pipefail
+        mkdir -p "$HOME/.local/bin"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        if [ "$INPUT_FROM_SOURCE" = "true" ]; then
+          cargo build --release --locked --manifest-path "$ACTION_PATH/Cargo.toml"
+          cp "$ACTION_PATH/target/release/opensast" "$HOME/.local/bin/opensast"
+          "$HOME/.local/bin/opensast" --version
+          exit 0
+        fi
+        version="$INPUT_VERSION"
+        if [ -z "$version" ] && [[ "$ACTION_REF" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          version="$ACTION_REF"
+        fi
+        # The installer from this action's own checkout, at the same ref, so
+        # a pinned action never runs whatever is on main today.
+        if [ -n "$version" ]; then
+          sh "$ACTION_PATH/install.sh" --version "$version" < /dev/null
+        else
+          sh "$ACTION_PATH/install.sh" < /dev/null
+        fi
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_NEW_ONLY: ${{ inputs.new-only }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_ENGINES: ${{ inputs.engines }}
+        INPUT_IMAGE: ${{ inputs.image }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+      run: |
+        set -uo pipefail
+        export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+        md="$RUNNER_TEMP/opensast-summary.md"
+        json="$RUNNER_TEMP/opensast.json"
+        args=(scan "$INPUT_PATH" --sarif "$INPUT_SARIF" --markdown "$md" --json)
+        [ -n "$INPUT_FAIL_ON" ] && args+=(--fail-on "$INPUT_FAIL_ON")
+        [ "$INPUT_NEW_ONLY" = "true" ] && args+=(--new-only)
+        [ -n "$INPUT_BASELINE" ] && args+=(--baseline "$INPUT_BASELINE")
+        [ -n "$INPUT_ENGINES" ] && args+=(--engines "$INPUT_ENGINES")
+        [ -n "$INPUT_IMAGE" ] && args+=(--image "$INPUT_IMAGE")
+
+        opensast "${args[@]}" > "$json"
+        code=$?
+
+        if [ "$INPUT_SUMMARY" = "true" ] && [ -f "$md" ]; then
+          cat "$md" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        {
+          echo "sarif=$INPUT_SARIF"
+          echo "json=$json"
+          if [ "$code" -eq 0 ]; then echo "passed=true"; else echo "passed=false"; fi
+        } >> "$GITHUB_OUTPUT"
+        # 1 is the gate failing, which should fail the job. Anything else is
+        # OpenSAST itself failing, which must not read as a clean scan.
+        exit "$code"

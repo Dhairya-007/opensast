@@ -284,6 +284,180 @@ h2 {{ font-size:1.05rem; margin:2rem 0 .5rem; }}
     )
 }
 
+/// What the Markdown summary needs that the stored scan does not carry.
+pub struct Verdict<'a> {
+    pub gate: Result<(), String>,
+    pub failed: &'a [String],
+    /// Fingerprints that are new, when the gate counted only new findings.
+    pub new: Option<&'a std::collections::HashSet<String>>,
+}
+
+impl Verdict<'_> {
+    /// The verdict a stored scan recorded, for `report --format markdown`.
+    pub fn from_stored(scan: &Scan) -> Verdict<'static> {
+        use crate::model::ScanStatus;
+        Verdict {
+            gate: match scan.status {
+                ScanStatus::Passed => Ok(()),
+                ScanStatus::Error => Err("the scan did not finish".into()),
+                _ => Err(scan
+                    .message
+                    .clone()
+                    .map(|m| format!("quality gate failed ({m})"))
+                    .unwrap_or_else(|| "quality gate failed".into())),
+            },
+            failed: &[],
+            new: None,
+        }
+    }
+}
+
+/// Text from the scanned repository, made safe for a Markdown table cell.
+///
+/// Titles, paths and rule ids are all chosen by whoever wrote the code being
+/// scanned. Unescaped, a `|` breaks the table, `<img>` renders, `[x](url)`
+/// becomes a link and `@someone` notifies a stranger when the summary is
+/// posted to a pull request.
+pub fn md_cell(s: &str, max: usize) -> String {
+    let flat: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cut: String = if flat.chars().count() > max {
+        let mut c: String = flat.chars().take(max.saturating_sub(1)).collect();
+        c.push('…');
+        c
+    } else {
+        flat
+    };
+    let mut out = String::with_capacity(cut.len() + 8);
+    for ch in cut.chars() {
+        match ch {
+            '\\' | '|' | '*' | '_' | '[' | ']' | '`' | '#' | '~' | '!' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            // A zero-width space after `@` keeps the text and loses the mention.
+            '@' => out.push_str("@\u{200B}"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// A summary for a pull request or `$GITHUB_STEP_SUMMARY`: the verdict, the
+/// counts, what is new (or what is worst), and what to upgrade.
+pub fn markdown(scan: &Scan, findings: &[Finding], v: &Verdict) -> String {
+    const ROWS: usize = 25;
+    let c = &scan.counts;
+    let mut s = String::new();
+    match &v.gate {
+        Ok(()) => s.push_str("## OpenSAST: quality gate passed\n\n"),
+        Err(reason) => {
+            s.push_str("## OpenSAST: quality gate failed\n\n");
+            s.push_str(&format!("> {}\n\n", md_cell(reason, 300)));
+        }
+    }
+    s.push_str(&format!(
+        "**{}** finding{} in `{}`: {} critical, {} high, {} medium, {} low, {} info",
+        c.total(),
+        if c.total() == 1 { "" } else { "s" },
+        md_cell(&scan.project, 80).replace('`', "'"),
+        c.critical,
+        c.high,
+        c.medium,
+        c.low,
+        c.info
+    ));
+    if let Some(new) = v.new {
+        s.push_str(&format!(" — **{} new**", new.len()));
+    }
+    s.push_str("\n\n");
+    if !v.failed.is_empty() {
+        s.push_str(
+            "**Incomplete:** these engines did not finish, so the counts above are short:\n\n",
+        );
+        for f in v.failed {
+            s.push_str(&format!("- {}\n", md_cell(f, 200)));
+        }
+        s.push('\n');
+    }
+
+    let (heading, rows): (&str, Vec<&Finding>) = match v.new {
+        Some(new) => (
+            "New findings",
+            findings
+                .iter()
+                .filter(|f| !f.suppressed && new.contains(&f.fingerprint))
+                .collect(),
+        ),
+        None => (
+            "Findings at high or above",
+            findings
+                .iter()
+                .filter(|f| !f.suppressed && f.severity >= Severity::High)
+                .collect(),
+        ),
+    };
+    if !rows.is_empty() {
+        s.push_str(&format!("### {heading}\n\n| Severity | Finding | Location | Engine |\n| --- | --- | --- | --- |\n"));
+        for f in rows.iter().take(ROWS) {
+            let loc = if f.line > 0 {
+                format!("{}:{}", f.file, f.line)
+            } else {
+                f.file.clone()
+            };
+            let mut engines = vec![f.engine.as_str()];
+            engines.extend(f.also_reported_by.iter().map(|e| e.as_str()));
+            s.push_str(&format!(
+                "| {} | {}<br><sub>{}</sub> | {} | {} |\n",
+                f.severity.as_str(),
+                md_cell(&f.title, 120),
+                md_cell(&f.rule_id, 80),
+                md_cell(&loc, 80),
+                engines.join(", ")
+            ));
+        }
+        if rows.len() > ROWS {
+            s.push_str(&format!("\n…and {} more.\n", rows.len() - ROWS));
+        }
+        s.push('\n');
+    }
+
+    let plan: Vec<_> = crate::fixes::plan(findings)
+        .into_iter()
+        .filter(|u| u.to.is_some())
+        .collect();
+    if !plan.is_empty() {
+        s.push_str("### Upgrades\n\n| Package | Upgrade | Fixes |\n| --- | --- | --- |\n");
+        for u in plan.iter().take(10) {
+            s.push_str(&format!(
+                "| {} | {} → {} | {} ({} critical, {} high) |\n",
+                md_cell(&u.package, 60),
+                md_cell(&u.from, 30),
+                md_cell(u.to.as_deref().unwrap_or(""), 30),
+                u.fixes.len(),
+                u.counts.critical,
+                u.counts.high
+            ));
+        }
+        if plan.len() > 10 {
+            s.push_str(&format!(
+                "\n…and {} more: `opensast fixes {}`.\n",
+                plan.len() - 10,
+                scan.id
+            ));
+        }
+        s.push('\n');
+    }
+    s.push_str(&format!(
+        "<sub>Scan {} · OpenSAST {}</sub>\n",
+        md_cell(&scan.id, 40),
+        env!("CARGO_PKG_VERSION")
+    ));
+    s
+}
+
 /// Findings by OWASP Top 10 (2021) category. Only shown when something maps,
 /// so a clean report is not padded with ten rows of zeros.
 fn owasp_section(findings: &[Finding]) -> String {
@@ -458,6 +632,53 @@ mod tests {
         assert!(out.contains("2.2.28"));
         // A06 for the dependency, whatever else its tags say.
         assert!(out.contains("<code>A06</code>"));
+    }
+
+    #[test]
+    fn markdown_cannot_be_steered_by_the_scanned_repository() {
+        let (scan, mut findings) = fixture();
+        findings[0].title =
+            "x | <img src=x onerror=alert(1)> [click](https://evil.test) @maintainer".into();
+        findings[0].file = "a|b`c.py".into();
+        let v = Verdict {
+            gate: Err("quality gate failed: 1 critical finding(s), limit is 0".into()),
+            failed: &[],
+            new: None,
+        };
+        let out = markdown(&scan, &findings, &v);
+        let row = out
+            .lines()
+            .find(|l| l.starts_with("| critical"))
+            .expect("a row");
+        // Exactly the five column separators of a four-column row.
+        assert_eq!(row.matches(" | ").count() + 2, 5, "{row}");
+        assert!(!out.contains("<img"), "{out}");
+        assert!(out.contains("\\[click\\]"), "{out}");
+        assert!(
+            !out.contains("@maintainer"),
+            "a mention must not survive: {out}"
+        );
+        assert!(out.contains("quality gate failed"));
+    }
+
+    #[test]
+    fn markdown_lists_only_new_findings_when_scoped_to_them() {
+        let (scan, mut findings) = fixture();
+        let mut old = findings[0].clone();
+        old.fingerprint = "old".into();
+        old.title = "an old one".into();
+        findings.push(old);
+        let new: std::collections::HashSet<String> = [findings[0].fingerprint.clone()].into();
+        let v = Verdict {
+            gate: Ok(()),
+            failed: &["sonar: not responding".to_string()],
+            new: Some(&new),
+        };
+        let out = markdown(&scan, &findings, &v);
+        assert!(out.contains("### New findings"));
+        assert!(!out.contains("an old one"));
+        assert!(out.contains("**1 new**"));
+        assert!(out.contains("**Incomplete:**"));
     }
 
     #[test]

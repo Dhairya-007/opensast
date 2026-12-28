@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Scan the built image: `opensast scan --image app:1.4`.** Trivy scans the image's OS and language packages, and each finding is linked back to the Dockerfile — to the `RUN` line that installs the package by name, or to the final `FROM` when nothing names it, with advice that it most likely came with the base image. `--dockerfile` names a non-default Dockerfile; `--image-only` skips the source engines. The image is exported with `docker save` on the host and only the tarball reaches the analyzer, never the Docker socket. Findings are identified by package and advisory, not tag, so a re-tag does not make them new; a failed image scan fails the gate like any other engine.
 
+- **A GitHub Action.** `uses: Dhairya-007/opensast@v0.3.0` installs the checksummed release binary for its own tag, scans, writes SARIF, and appends a summary to the job page. Inputs for the path, threshold, new-only gating with a baseline, engines, an image, and building from source; outputs for the SARIF path, the verdict and the full JSON result, which a main-branch run can keep as the next baseline. Inputs reach its scripts through the environment, never by interpolation, so a value cannot become code.
+- **`--markdown <file>`**, and `report --format markdown`: the verdict, the counts, engines that did not finish, the new findings (or the worst, when the gate counts everything) and the upgrades that fix them, for `$GITHUB_STEP_SUMMARY` or a PR comment. Text from the scanned repository is escaped so it cannot break the table, render HTML, add links or mention anyone.
+- `install.sh --version vX.Y.Z` installs a given release instead of the latest, and refuses anything that is not a plain release tag.
+
 ### Changed
 
 - `--fail-on` now changes only the thresholds: category limits and `new_only` from the policy still apply.
