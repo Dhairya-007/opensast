@@ -121,7 +121,9 @@ jobs:
         run: |
           test -s fixture.sarif
           python3 -c "import json; d = json.load(open('fixture.sarif')); assert d['runs'][0]['results'], 'no SARIF results'"
-          grep -q "OpenSAST: quality gate" "$GITHUB_STEP_SUMMARY"
+          # Each step gets its own $GITHUB_STEP_SUMMARY, so check the file the
+          # action appended to its summary, not this step's empty one.
+          grep -q "OpenSAST: quality gate" "$RUNNER_TEMP/opensast-summary.md"
 
       - name: Prepare for offline scanning
         run: opensast offline prepare testdata/vulnerable
