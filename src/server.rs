@@ -940,7 +940,8 @@ async fn project_trend(
     AxPath(key): AxPath<String>,
 ) -> ApiResult<impl IntoResponse> {
     let points = st.store.trend(&key).await?;
-    Ok(Json(json!({ "points": points })))
+    let fix = st.store.fix_stats(&key).await?;
+    Ok(Json(json!({ "points": points, "fix": fix })))
 }
 
 #[derive(Deserialize)]

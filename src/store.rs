@@ -18,6 +18,98 @@ pub struct TrendPoint {
     pub fixed: u32,
 }
 
+/// How long findings take to be fixed, and how long the open ones have been
+/// open, per severity. Measured by fingerprint across a project's scans.
+#[derive(Debug, Clone, Default, serde::Serialize, PartialEq)]
+pub struct FixStats {
+    pub by_severity: Vec<FixRow>,
+    /// Scans left out because an engine failed in them: a finding missing
+    /// from an incomplete scan was not fixed, it was not looked for.
+    pub skipped_incomplete: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct FixRow {
+    pub severity: Severity,
+    pub fixed: u32,
+    /// Median days from first seen to first scan without it.
+    pub median_days_to_fix: Option<f64>,
+    pub open: u32,
+    pub oldest_open_days: Option<f64>,
+}
+
+/// The walk behind `FixStats`, apart from the database so it can be tested.
+/// `scans` are oldest first: (when, the live findings it saw).
+pub fn fix_stats(
+    scans: &[(time::OffsetDateTime, Vec<(String, Severity)>)],
+    now: time::OffsetDateTime,
+) -> Vec<FixRow> {
+    use std::collections::HashMap;
+    let mut open: HashMap<&str, (time::OffsetDateTime, Severity)> = HashMap::new();
+    let mut fixed: HashMap<Severity, Vec<f64>> = HashMap::new();
+    for (at, seen) in scans {
+        let here: std::collections::HashSet<&str> =
+            seen.iter().map(|(fp, _)| fp.as_str()).collect();
+        let gone: Vec<&str> = open
+            .keys()
+            .filter(|fp| !here.contains(*fp))
+            .copied()
+            .collect();
+        for fp in gone {
+            let (first, sev) = open.remove(fp).expect("listed from open");
+            fixed.entry(sev).or_default().push(days(*at - first));
+        }
+        for (fp, sev) in seen {
+            open.entry(fp.as_str()).or_insert((*at, *sev));
+        }
+    }
+    [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+        Severity::Info,
+    ]
+    .into_iter()
+    .map(|sev| {
+        let mut f = fixed.remove(&sev).unwrap_or_default();
+        f.sort_by(|a, b| a.total_cmp(b));
+        let ages: Vec<f64> = open
+            .values()
+            .filter(|(_, s)| *s == sev)
+            .map(|(first, _)| days(now - *first))
+            .collect();
+        FixRow {
+            severity: sev,
+            fixed: f.len() as u32,
+            median_days_to_fix: median(&f),
+            open: ages.len() as u32,
+            oldest_open_days: ages.iter().copied().reduce(f64::max).map(round1),
+        }
+    })
+    .collect()
+}
+
+fn days(d: time::Duration) -> f64 {
+    d.as_seconds_f64() / 86_400.0
+}
+
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+fn median(sorted: &[f64]) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let m = sorted.len() / 2;
+    Some(round1(if sorted.len() % 2 == 1 {
+        sorted[m]
+    } else {
+        (sorted[m - 1] + sorted[m]) / 2.0
+    }))
+}
+
 #[derive(Clone)]
 pub struct Store {
     conn: Arc<Mutex<Connection>>,
@@ -384,6 +476,57 @@ impl Store {
     /// Computed by fingerprint in SQL rather than in the browser: comparing two
     /// scans otherwise means shipping every finding of every scan to the client
     /// just to diff them.
+    /// Time to fix, per severity, across a project's completed scans.
+    pub async fn fix_stats(&self, project: &str) -> Result<FixStats> {
+        let c = self.conn.lock().await;
+        let mut stmt = c.prepare(
+            "SELECT id, started_at, message FROM scans
+             WHERE project=?1 AND status IN ('passed','failed')
+             ORDER BY started_at ASC, rowid ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![project], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut skipped = 0;
+        let mut scans = vec![];
+        for (id, started_at, message) in rows {
+            // A scan with an engine failure is incomplete: what it did not see
+            // was not fixed.
+            if message.is_some() {
+                skipped += 1;
+                continue;
+            }
+            let Ok(at) = time::OffsetDateTime::parse(
+                &started_at,
+                &time::format_description::well_known::Rfc3339,
+            ) else {
+                continue;
+            };
+            let mut f = c.prepare(
+                "SELECT fingerprint, severity FROM findings WHERE scan_id=?1 AND suppressed=0",
+            )?;
+            let seen = f
+                .query_map(params![id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        Severity::parse(&r.get::<_, String>(1)?),
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            scans.push((at, seen));
+        }
+        Ok(FixStats {
+            by_severity: fix_stats(&scans, time::OffsetDateTime::now_utc()),
+            skipped_incomplete: skipped,
+        })
+    }
+
     pub async fn trend(&self, project: &str) -> Result<Vec<TrendPoint>> {
         let c = self.conn.lock().await;
 
@@ -625,6 +768,103 @@ mod tests {
         let p = back[0].package.as_ref().expect("package read back");
         assert_eq!(p.name, "django");
         assert_eq!(p.fixed, vec!["2.2.28", "3.2.13"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn at(day: u8) -> time::OffsetDateTime {
+        time::Date::from_calendar_date(2026, time::Month::December, day)
+            .unwrap()
+            .midnight()
+            .assume_utc()
+    }
+
+    #[test]
+    fn time_to_fix_is_measured_from_first_seen_to_first_absent() {
+        let scans = vec![
+            (
+                at(1),
+                vec![
+                    ("a".to_string(), Severity::Critical),
+                    ("b".into(), Severity::Critical),
+                ],
+            ),
+            (
+                at(3),
+                vec![
+                    ("b".into(), Severity::Critical),
+                    ("c".into(), Severity::High),
+                ],
+            ),
+            (at(11), vec![("c".into(), Severity::High)]),
+        ];
+        let rows = fix_stats(&scans, at(21));
+        let crit = &rows[0];
+        // a: 1 → 3 (2 days); b: 1 → 11 (10 days); median of [2, 10] is 6.
+        assert_eq!((crit.fixed, crit.median_days_to_fix), (2, Some(6.0)));
+        assert_eq!((crit.open, crit.oldest_open_days), (0, None));
+        let high = &rows[1];
+        // c is still open, first seen on the 3rd: 18 days old on the 21st.
+        assert_eq!(
+            (high.fixed, high.open, high.oldest_open_days),
+            (0, 1, Some(18.0))
+        );
+    }
+
+    #[test]
+    fn a_finding_that_returns_is_open_again_from_its_return() {
+        let scans = vec![
+            (at(1), vec![("a".to_string(), Severity::High)]),
+            (at(2), vec![]),
+            (at(5), vec![("a".to_string(), Severity::High)]),
+        ];
+        let high = &fix_stats(&scans, at(6))[1];
+        assert_eq!((high.fixed, high.median_days_to_fix), (1, Some(1.0)));
+        assert_eq!((high.open, high.oldest_open_days), (1, Some(1.0)));
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_scan_does_not_count_its_missing_findings_as_fixed() {
+        let dir = std::env::temp_dir().join(format!("opensast-ttf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let mk = |id: &str, when: &str| Scan {
+            id: id.into(),
+            project: "p".into(),
+            path: "/x".into(),
+            status: ScanStatus::Running,
+            started_at: when.into(),
+            finished_at: None,
+            engines: vec![],
+            languages: vec![],
+            counts: Counts::default(),
+            message: None,
+        };
+        let finding: Finding = serde_json::from_value(serde_json::json!({
+            "fingerprint": "fp", "engine": "semgrep", "rule_id": "r", "title": "t",
+            "severity": "critical", "file": "a.py", "line": 1
+        }))
+        .unwrap();
+        for (id, when) in [
+            ("s1", "2026-12-01T00:00:00Z"),
+            ("s2", "2026-12-02T00:00:00Z"),
+        ] {
+            store.create_scan(&mk(id, when)).await.unwrap();
+        }
+        store.save_findings("s1", &[finding]).await.unwrap();
+        store
+            .set_status("s1", ScanStatus::Failed, None)
+            .await
+            .unwrap();
+        // s2 saw nothing, because semgrep failed in it.
+        store
+            .set_status("s2", ScanStatus::Failed, Some("semgrep: timed out"))
+            .await
+            .unwrap();
+        let stats = store.fix_stats("p").await.unwrap();
+        assert_eq!(stats.skipped_incomplete, 1);
+        assert_eq!(stats.by_severity[0].fixed, 0, "not fixed: not looked for");
+        assert_eq!(stats.by_severity[0].open, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

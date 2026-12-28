@@ -35,6 +35,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Link to one finding.** `#/scan/<id>/<fingerprint>` opens the dashboard on that finding, and a `&token=…` beside a route keeps the route instead of dropping it.
 
+- **Time to fix.** A project's Trends tab has a table of how many findings of each severity were fixed, the median time from the scan a finding first appeared in to the first scan without it, how many are still open, and how old the oldest open one is. Scans in which an engine failed are left out and counted: a finding missing from an incomplete scan was not fixed, it was not looked for. Also in `/api/projects/{key}/trend` as `fix`.
+
 ### Changed
 
 - **A new dashboard.** Sections are tabs in the header, with **New scan** as its one primary action, so findings and code get the full width. The overview leads with the number that matters — open critical findings — and tiles that show the change since each project's previous scan, then a chart redrawn at its real width (thin columns, rounded data ends, labels only on the latest and worst scan, a table view under it) and a card per project with its gate and severity mix. A project page carries its gate as a badge, the scan log folds away once the result is in, and findings sit in grouped lists beside a sticky code pane. `j`/`k` move between findings, `/` searches, **Copy path** and **Copy link** are on every finding. It works from a 360 px phone — tabs on their own row, tables as labelled cards — to a 1920 px monitor, in light and dark, checked at eight widths for anything that spills off the screen. The layout follows the Vercel analysis in [awesome-design-md](https://github.com/voltagent/awesome-design-md) in OpenSAST's own mark, accent and severity colours.
