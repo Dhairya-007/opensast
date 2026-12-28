@@ -374,7 +374,7 @@ the analysis token, in `.opensast/config.json` (mode 600).
 | `opensast serve [--bind ADDR]` | Serve the dashboard |
 | `opensast scans` | List recorded scans |
 | `opensast fixes [<id>] [--json]` | Plan dependency upgrades from a scan: one line per package, with the version that fixes it |
-| `opensast report <id> --format sarif\|html\|owasp` | Re-export a stored scan; `owasp` is a Markdown table by OWASP Top 10 category |
+| `opensast report <id> --format sarif\|html\|markdown\|owasp` | Re-export a stored scan; `markdown` is the PR summary, `owasp` a table by OWASP Top 10 category |
 | `opensast sbom <path> [--format cyclonedx\|spdx]` | Write a bill of materials |
 | `opensast explain <scan-id>` | Ask Claude what the worst findings mean and how to fix them (needs `ANTHROPIC_API_KEY`) |
 | `opensast engines` | Show what each engine contributes |
@@ -395,6 +395,7 @@ opensast scan . --fail-on high               # fail at high and above
 opensast scan . --new-only                   # count only what earlier scans had not seen
 opensast scan . --baseline main.json         # ...or what a given scan / --json / SARIF had not
 opensast scan . --json                       # machine-readable output
+opensast scan . --markdown summary.md        # summary for a PR or job page
 ```
 
 ```bash
@@ -664,8 +665,9 @@ accepting risk is a change to the repository, and it should arrive as one.
 
 ## In CI
 
-`scan` exits non-zero when the gate fails, so it drops straight into a pipeline.
-This uploads SARIF so findings appear on the pull request:
+The action installs the release binary it is pinned to, checks its SHA-256,
+runs the scan, writes SARIF, and puts a summary on the job page — the verdict,
+the counts, the new or worst findings and the upgrades that fix them:
 
 ```yaml
 name: SAST
@@ -684,19 +686,58 @@ jobs:
           # gitleaks scans history; without this it only sees one commit.
           fetch-depth: 0
 
-      # The release binary, checked against its SHA-256. No toolchain needed.
-      - run: curl -fsSL https://raw.githubusercontent.com/Dhairya-007/opensast/main/install.sh | sh
-      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - uses: Dhairya-007/opensast@v0.3.0
+        id: opensast
 
-      # No `opensast up` here, so SonarQube is skipped and the six engines that
-      # need no server run. An engine that fails, fails the gate.
-      - run: opensast scan . --sarif results.sarif
-        continue-on-error: true
-
-      - uses: github/codeql-action/upload-sarif@v3
+      # The gate failing fails the step above; upload the findings anyway so
+      # they appear on the pull request.
+      - if: always()
+        uses: github/codeql-action/upload-sarif@v4
         with:
-          sarif_file: results.sarif
+          sarif_file: ${{ steps.opensast.outputs.sarif }}
 ```
+
+No `opensast up` runs in a CI runner, so SonarQube is skipped and the six
+engines that need no server run. An engine that fails, fails the gate.
+
+| Input | Default | |
+| --- | --- | --- |
+| `path` | `.` | Directory to scan |
+| `fail-on` | policy | `critical`, `high`, `medium` or `low` |
+| `new-only` | `false` | Count only findings new against `baseline` |
+| `baseline` | | A `scan --json` or SARIF file from the main branch; implies `new-only` |
+| `engines` | policy | Comma-separated subset |
+| `image` | | A built image to scan as well |
+| `sarif` | `opensast.sarif` | Where to write SARIF |
+| `summary` | `true` | Append the Markdown summary to the job summary |
+| `version` | the action's tag | Release to install |
+| `from-source` | `false` | Build the action's checkout with cargo instead |
+
+Outputs are `sarif`, `passed` (`"true"` or `"false"`) and `json`, the full
+result, which a main-branch run can save as the next pull request's baseline:
+
+```yaml
+      # On main: keep the result.
+      - uses: actions/upload-artifact@v4
+        with: { name: opensast-baseline, path: "${{ steps.opensast.outputs.json }}" }
+```
+
+Inputs reach the action's scripts through the environment, never by `${{ }}`
+interpolation into the script text, so a value cannot become code.
+
+Without the action, the same thing by hand:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Dhairya-007/opensast/main/install.sh | sh -s -- --version v0.3.0
+opensast scan . --sarif results.sarif --markdown "$RUNNER_TEMP/summary.md"
+cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+```
+
+`--markdown` works anywhere a Markdown summary is wanted — a GitLab job, a PR
+comment. Everything in it that comes from the scanned repository is escaped:
+a file named `x|<img src=x>` cannot break the table or render, and `@name` in
+a finding cannot notify anyone. `opensast report <id> --format markdown`
+writes the same summary for a stored scan.
 
 ## Configuration
 

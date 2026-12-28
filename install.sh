@@ -5,13 +5,16 @@
 #
 #   ./install.sh --from-source
 #
+#   ./install.sh --version v0.3.0
+#
 # Checks what this machine is missing, tells you exactly how to fix it,
 # installs OpenSAST and runs the first-time setup.
 #
 # By default it downloads the release binary for this platform and verifies its
 # checksum, so nothing but Docker is needed. Pass --from-source to build with
 # cargo instead, which is also the automatic fallback when no binary is
-# published for the platform.
+# published for the platform. --version installs that release rather than the
+# latest, which is how a pinned CI step gets the binary it was written for.
 #
 # It never installs anything with sudo on your behalf. It prints the command
 # and asks; a script that silently runs package managers as root is not worth
@@ -28,13 +31,29 @@ fi
 REPO=Dhairya-007/opensast
 FROM_SOURCE=0
 NEEDS_PATH=""
-for arg in "$@"; do
-  case "$arg" in
+VERSION="${OPENSAST_VERSION:-}"
+while [ $# -gt 0 ]; do
+  case "$1" in
     --from-source) FROM_SOURCE=1 ;;
-    -h|--help) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
-    *) printf 'unknown option: %s\n' "$arg" >&2; exit 2 ;;
+    --version)
+      [ $# -ge 2 ] || { printf -- '--version needs a release tag, e.g. v0.3.0\n' >&2; exit 2; }
+      VERSION="$2"; shift ;;
+    --version=*) VERSION="${1#--version=}" ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) printf 'unknown option: %s\n' "$1" >&2; exit 2 ;;
   esac
+  shift
 done
+# The tag becomes part of a URL: accept exactly vMAJOR.MINOR.PATCH.
+if [ -n "$VERSION" ]; then
+  case "$VERSION" in
+    v[0-9]*.[0-9]*.[0-9]*) ;;
+    *) printf 'not a release tag: %s (expected e.g. v0.3.0)\n' "$VERSION" >&2; exit 2 ;;
+  esac
+  if printf '%s' "$VERSION" | grep -q '[^v0-9.]'; then
+    printf 'not a release tag: %s (expected e.g. v0.3.0)\n' "$VERSION" >&2; exit 2
+  fi
+fi
 
 # %b, not %s: the messages below use \n for spacing, and %s prints it
 # literally. The first screen of a fresh install read "\nDone." for three
@@ -187,7 +206,11 @@ if [ "$FROM_SOURCE" -eq 0 ]; then
     exit 1
   fi
 
-  BASE="https://github.com/$REPO/releases/latest/download"
+  if [ -n "$VERSION" ]; then
+    BASE="https://github.com/$REPO/releases/download/$VERSION"
+  else
+    BASE="https://github.com/$REPO/releases/latest/download"
+  fi
   TMP="$(mktemp -d)"
   trap 'rm -rf "$TMP"' EXIT
 

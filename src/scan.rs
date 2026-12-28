@@ -42,9 +42,9 @@ pub struct ScanOutcome {
     pub failed: Vec<String>,
     /// The gate's verdict on the findings alone. `failed` overrides it.
     pub gate: Result<(), String>,
-    /// How many live findings the baseline did not hold. Only counted when
-    /// the gate is scoped to new findings.
-    pub new: Option<usize>,
+    /// Fingerprints of the live findings the baseline did not hold. Only
+    /// computed when the gate is scoped to new findings.
+    pub new: Option<HashSet<String>>,
 }
 
 /// Decides a finished scan's status.
@@ -404,11 +404,12 @@ pub async fn run(
                 known
             }
         };
-        let n = merged
+        let fresh: HashSet<String> = merged
             .iter()
             .filter(|f| !f.suppressed && !known.contains(&f.fingerprint))
-            .count();
-        (Some(known), Some(n))
+            .map(|f| f.fingerprint.clone())
+            .collect();
+        (Some(known), Some(fresh))
     } else {
         (None, None)
     };

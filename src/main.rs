@@ -102,8 +102,9 @@ pub fn now() -> String {
     name = "opensast",
     version,
     about = "Automated SAST on top of SonarQube Community Edition",
-    long_about = "Runs SonarQube Community Edition alongside Semgrep, gitleaks and Trivy, \
-                  merges their findings into one deduplicated set, and serves a dashboard."
+    long_about = "Runs SonarQube Community Edition alongside Semgrep, gitleaks, Trufflehog, \
+                  Trivy, OSV-Scanner and Checkov, merges their findings into one deduplicated \
+                  set, and serves a dashboard."
 )]
 struct Cli {
     /// Where to keep the database, config and analysis token.
@@ -154,6 +155,10 @@ enum Command {
         /// Write an HTML report here.
         #[arg(long)]
         html: Option<PathBuf>,
+        /// Write a Markdown summary here: the verdict, what is new or worst,
+        /// and what to upgrade. Sized for `$GITHUB_STEP_SUMMARY` or a PR comment.
+        #[arg(long)]
+        markdown: Option<PathBuf>,
         /// Fail at this severity or worse, overriding the configured gate.
         #[arg(long, value_parser = ["critical", "high", "medium", "low"])]
         fail_on: Option<String>,
@@ -188,7 +193,7 @@ enum Command {
     Report {
         scan_id: String,
         /// `owasp` is a Markdown table of findings by OWASP Top 10 (2021) category.
-        #[arg(long, value_parser = ["sarif", "html", "owasp"], default_value = "html")]
+        #[arg(long, value_parser = ["sarif", "html", "markdown", "owasp"], default_value = "html")]
         format: String,
         /// Write here instead of stdout.
         #[arg(long, short)]
@@ -418,6 +423,7 @@ async fn real_main() -> Result<()> {
             engines: chosen,
             sarif,
             html,
+            markdown,
             fail_on,
             no_gate,
             new_only,
@@ -522,7 +528,7 @@ async fn real_main() -> Result<()> {
                         "reason": gate_result.as_ref().err(),
                         "failed_engines": outcome.failed,
                         "new_only": cfg.gate.new_only,
-                        "new_findings": outcome.new,
+                        "new_findings": outcome.new.as_ref().map(|n| n.len()),
                     },
                     "findings": findings,
                     "upgrades": fixes::plan(&findings),
@@ -530,8 +536,8 @@ async fn real_main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&doc)?);
             } else {
                 print_summary(&scan_row, &findings);
-                if let Some(n) = outcome.new {
-                    println!("{n} of them new — the gate counts only these");
+                if let Some(n) = &outcome.new {
+                    println!("{} of them new — the gate counts only these", n.len());
                 }
             }
 
@@ -546,6 +552,17 @@ async fn real_main() -> Result<()> {
                 std::fs::write(&p, report::html(&scan_row, &findings))?;
                 if !json {
                     println!("HTML written to {}", p.display());
+                }
+            }
+            if let Some(p) = markdown {
+                let verdict = report::Verdict {
+                    gate: gate_result.clone(),
+                    failed: &outcome.failed,
+                    new: outcome.new.as_ref(),
+                };
+                std::fs::write(&p, report::markdown(&scan_row, &findings, &verdict))?;
+                if !json {
+                    println!("Markdown written to {}", p.display());
                 }
             }
 
@@ -580,6 +597,11 @@ async fn real_main() -> Result<()> {
             let body = match format.as_str() {
                 "sarif" => serde_json::to_string_pretty(&report::sarif(&scan_row, &findings))?,
                 "owasp" => owasp::markdown(&scan_row.project, &findings),
+                "markdown" => report::markdown(
+                    &scan_row,
+                    &findings,
+                    &report::Verdict::from_stored(&scan_row),
+                ),
                 _ => report::html(&scan_row, &findings),
             };
             match out {
