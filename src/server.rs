@@ -38,6 +38,108 @@ pub struct AppState {
     pub state_dir: PathBuf,
     /// Scans are heavy; queue rather than thrash the machine.
     pub slots: Arc<Semaphore>,
+    /// Every `/api/` request must present this, as the session cookie or a
+    /// bearer token. See `require_token`.
+    pub token: Arc<str>,
+}
+
+/// The cookie the dashboard holds once it has presented the token.
+pub const SESSION_COOKIE: &str = "opensast_session";
+
+/// Generates an access token: 256 bits from two v4 UUIDs' random bits.
+pub fn new_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Equal-length comparison that does not stop at the first differing byte,
+/// so response timing says nothing about how much of a guess was right.
+fn same(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0u8, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+/// The token a request presents, from `Authorization: Bearer` or the cookie.
+fn presented(headers: &axum::http::HeaderMap) -> Option<String> {
+    if let Some(v) = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        return Some(v.trim().to_string());
+    }
+    headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == SESSION_COOKIE)
+        .map(|(_, v)| v.to_string())
+}
+
+/// Gates the API on the access token.
+///
+/// The scan endpoint mounts any host path it is given into a container, so
+/// "only reachable on loopback" was never enough: any web page the user
+/// visits can send requests to 127.0.0.1, and a DNS-rebinding page can read
+/// the answers. A token the page cannot know closes both. The cookie is
+/// `SameSite=Strict`, so another site's form cannot ride on it either.
+///
+/// Open without a token: the dashboard's own files, which are public in the
+/// binary anyway; `/api/health`, for the container healthcheck; and
+/// `/api/session`, which is where the token is presented.
+async fn require_token(
+    State(st): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let path = req.uri().path();
+    let open = !path.starts_with("/api/") || path == "/api/health" || path == "/api/session";
+    if open || presented(req.headers()).is_some_and(|t| same(&t, &st.token)) {
+        return next.run(req).await;
+    }
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({
+            "error": "this dashboard needs its access token: open the link `opensast serve` printed"
+        })),
+    )
+        .into_response()
+}
+
+#[derive(Deserialize)]
+struct SessionBody {
+    token: String,
+}
+
+/// Trades the token for a session cookie, so the dashboard's plain links —
+/// report downloads — carry it without the token ever sitting in a URL.
+async fn open_session(State(st): State<AppState>, Json(body): Json<SessionBody>) -> Response {
+    if !same(body.token.trim(), &st.token) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "that is not this dashboard's access token" })),
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NO_CONTENT,
+        [(
+            axum::http::header::SET_COOKIE,
+            format!(
+                "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/",
+                st.token
+            ),
+        )],
+    )
+        .into_response()
 }
 
 /// Converts anyhow errors into JSON the dashboard can display.
@@ -63,7 +165,12 @@ impl IntoResponse for AppError {
 type ApiResult<T> = std::result::Result<T, AppError>;
 
 pub fn router(state: AppState) -> Router {
-    routes().with_state(state)
+    routes()
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            require_token,
+        ))
+        .with_state(state)
 }
 
 /// The route table on its own, without state.
@@ -73,6 +180,7 @@ pub fn router(state: AppState) -> Router {
 fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/health", get(health))
+        .route("/api/session", post(open_session))
         .route("/api/engines", get(list_engines))
         .route("/api/stack", get(stack_status))
         .route("/api/auth", get(auth_status).post(sign_in).delete(sign_out))
@@ -953,6 +1061,116 @@ fn shellexpand_tilde(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real server on an ephemeral port, so the gate is tested as a browser
+    /// and a script meet it rather than as a function call.
+    async fn running(token: &str) -> (String, tokio::task::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!(
+            "opensast-auth-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState {
+            store: Store::open(&dir).unwrap(),
+            cfg: Arc::new(RwLock::new(Config::default())),
+            state_dir: dir,
+            slots: Arc::new(Semaphore::new(1)),
+            token: token.into(),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+        (base, h)
+    }
+
+    #[tokio::test]
+    async fn the_api_wants_the_token_and_the_page_does_not() {
+        let (base, h) = running("s3cret-token").await;
+        let c = reqwest::Client::new();
+        let get = |p: &str| c.get(format!("{base}{p}"));
+
+        // A page on another site can reach loopback; it cannot know this.
+        assert_eq!(get("/api/scans").send().await.unwrap().status(), 401);
+        assert_eq!(
+            get("/api/scans/x/file?path=/etc/passwd")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            get("/api/scans")
+                .bearer_auth("wrong")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            get("/api/scans")
+                .bearer_auth("s3cret-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        // The dashboard's files and the healthcheck stay open.
+        assert_eq!(get("/").send().await.unwrap().status(), 200);
+        assert_eq!(get("/app.js").send().await.unwrap().status(), 200);
+        assert_eq!(get("/api/health").send().await.unwrap().status(), 200);
+        h.abort();
+    }
+
+    #[tokio::test]
+    async fn presenting_the_token_once_yields_a_strict_cookie() {
+        let (base, h) = running("s3cret-token").await;
+        let c = reqwest::Client::new();
+        let wrong = c
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "token": "guess" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), 401);
+        assert!(wrong.headers().get("set-cookie").is_none());
+
+        let ok = c
+            .post(format!("{base}/api/session"))
+            .json(&json!({ "token": "s3cret-token" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 204);
+        let cookie = ok.headers()["set-cookie"].to_str().unwrap().to_string();
+        assert!(
+            cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"),
+            "{cookie}"
+        );
+
+        let pair = cookie.split(';').next().unwrap().to_string();
+        let with = c
+            .get(format!("{base}/api/scans"))
+            .header("cookie", format!("theme=dark; {pair}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(with.status(), 200);
+        h.abort();
+    }
+
+    #[test]
+    fn tokens_are_long_and_unalike() {
+        let (a, b) = (new_token(), new_token());
+        assert_eq!(a.len(), 64);
+        assert_ne!(a, b);
+        assert!(same(&a, &a.clone()) && !same(&a, &b) && !same(&a, &a[..63]));
+    }
 
     #[test]
     fn tilde_expands_against_home() {

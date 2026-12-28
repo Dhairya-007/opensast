@@ -399,25 +399,65 @@ async fn real_main() -> Result<()> {
                      authentication first, then pass --allow-remote."
                 ),
                 Bind::ContainerDefault => tracing::warn!(
-                    "bound to {addr} inside a container. This API is unauthenticated and can read \
-                     any file this process can read, so publish it to loopback only: \
-                     -p 127.0.0.1:7878:7878"
+                    "bound to {addr} inside a container. The API needs the access token, but \
+                     whoever holds it can read any file this process can read, so publish it \
+                     to loopback only: -p 127.0.0.1:7878:7878"
                 ),
                 Bind::Explicit => tracing::warn!(
-                    "bound to {addr} with --allow-remote: this API is unauthenticated and can read \
-                     any file this process can read"
+                    "bound to {addr} with --allow-remote. The API needs the access token, which \
+                     travels in plain HTTP here: put TLS in front before using it across a network"
                 ),
                 Bind::Loopback => {}
             }
 
+            // One token per installation, kept with the SonarQube token in
+            // the 0600 config, so a bookmarked link keeps working.
+            let token = match std::env::var("OPENSAST_TOKEN")
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+            {
+                // The dashboard reads it back out of a URL fragment, so it has
+                // to survive one unescaped, and be long enough not to guess.
+                Some(t) => {
+                    let t = t.trim().to_string();
+                    let ok = (16..=128).contains(&t.len())
+                        && t.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                    if !ok {
+                        anyhow::bail!(
+                            "OPENSAST_TOKEN must be 16 to 128 characters of A-Z, a-z, 0-9, - and _"
+                        );
+                    }
+                    t
+                }
+                None => match &cfg.serve_token {
+                    Some(t) => t.clone(),
+                    None => {
+                        let t = server::new_token();
+                        cfg.serve_token = Some(t.clone());
+                        cfg.save(&dir)
+                            .context("saving the dashboard access token")?;
+                        t
+                    }
+                },
+            };
             let store = Store::open(&dir)?;
             let state = server::AppState {
                 store,
                 cfg: Arc::new(RwLock::new(cfg)),
                 state_dir: dir.clone(),
                 slots: Arc::new(Semaphore::new(scan::MAX_CONCURRENT_SCANS)),
+                token: token.as_str().into(),
             };
-            println!("dashboard: http://{addr}");
+            // An unspecified address is not one a browser can open.
+            let shown = if addr.ip().is_unspecified() {
+                SocketAddr::from(([127, 0, 0, 1], addr.port()))
+            } else {
+                addr
+            };
+            // In the fragment: a browser never sends it, so it stays out of
+            // request lines, proxies and access logs.
+            println!("dashboard: http://{shown}/#token={token}");
             server::serve(state, addr).await?;
         }
 

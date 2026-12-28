@@ -32,6 +32,7 @@ const MACHINE_ONLY: &[&str] = &[
     "sonar_token",
     "sonar_password",
     "db_password",
+    "serve_token",
 ];
 
 /// The file as written. Unknown keys are an error: a misspelt `[gaet]` that

@@ -132,7 +132,7 @@ it.
 | Findings → dashboard | DOM built with `createElement`/`textContent`. The one `innerHTML` in `web/` is the code viewer assigning highlight.js output, which escapes `&`, `<` and `>`; the language comes from a fixed table, not the repository, and any failure falls back to `textContent` |
 | Secrets → storage | gitleaks runs with `--redact`; Trufflehog's report carries the raw secret and the parser never reads that field. Either way a credential never reaches the database or a report |
 | Findings → Anthropic | Nothing leaves the machine unless `ANTHROPIC_API_KEY` is set and `explain` is run. What it sends is built field by field in `explain.rs`, not serialized from a `Finding` |
-| HTTP API → host | The scan endpoint mounts arbitrary host paths and has no auth, so `serve` is loopback-only and refuses other interfaces without `--allow-remote` |
+| HTTP API → host | The scan endpoint mounts arbitrary host paths, so every `/api/` route but `health` and `session` needs the access token (`require_token` in `server.rs`), as a `SameSite=Strict` cookie or a bearer header, compared in constant time. That stops cross-site and DNS-rebinding requests from a browser. `serve` is also loopback-only and refuses other interfaces without `--allow-remote`, because the token travels in plain HTTP |
 
 ## Adding an engine
 

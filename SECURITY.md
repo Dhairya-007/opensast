@@ -25,10 +25,11 @@ In scope:
 
 Out of scope:
 
-- **The scan API being unauthenticated.** This is documented, not a bug. It takes
-  a filesystem path and mounts it into a container, so it is loopback-only by
-  default and refuses other interfaces without `--allow-remote`. If you expose it
-  deliberately, authentication is your responsibility.
+- **Exposing the API without TLS.** Every API request needs the access token,
+  but the token travels in plain HTTP, so `serve` is loopback-only by default
+  and refuses other interfaces without `--allow-remote`. If you expose it
+  deliberately, transport security is your responsibility. A way to call the
+  API *without* the token is in scope.
 - Vulnerabilities in SonarQube, Semgrep, gitleaks or Trivy themselves — report
   those upstream. Do tell us if OpenSAST *configures* them insecurely.
 - False positives or false negatives in engine rules.

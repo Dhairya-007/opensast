@@ -316,8 +316,10 @@ has no `/var/run/docker.sock` at all — it listens on
 Published for `linux/amd64` and `linux/arm64`. Note `-p 127.0.0.1:7878:7878`:
 inside a container the dashboard binds `0.0.0.0`, because that is the only
 address a published port can reach, so what decides who can get to it is the
-host side of `-p`. Publishing it as `-p 7878:7878` puts an unauthenticated API
-that can read any file the process can read on your network.
+host side of `-p`. Publishing it as `-p 7878:7878` puts an API that can read
+any file the process can read on your network, guarded only by a token sent
+over plain HTTP. The container prints the dashboard link, token included, when
+it starts; `-e OPENSAST_TOKEN=…` sets one of your own.
 
 Mounting the Docker socket also gives the container control of the host's
 daemon, which is root-equivalent — see [Security](#security) before using it on
@@ -779,11 +781,17 @@ so two runs of the same commit analyze against the same rules.
 
 Please read this before deploying it for a team.
 
-- **The scan API is unauthenticated and takes a filesystem path**, which it
-  mounts into a container. Anyone who can reach it can read any file the process
-  can read. `serve` therefore binds to `127.0.0.1` and **refuses any other
-  interface** unless you pass `--allow-remote`. Put real authentication in front
-  of it first.
+- **The scan API takes a filesystem path**, which it mounts into a container,
+  so whoever can call it can read any file the process can read. Every `/api/`
+  request therefore needs the **access token**: `opensast serve` prints a link
+  ending in `#token=…`, and the dashboard trades it for an `HttpOnly`,
+  `SameSite=Strict` session cookie. Scripts send `Authorization: Bearer …`. This
+  is what stops another web page — which can always send requests to
+  `127.0.0.1`, and with DNS rebinding read the answers — from using the API.
+  The token is generated once and kept in `config.json` (mode 600);
+  `OPENSAST_TOKEN` overrides it. `serve` still binds to `127.0.0.1` and
+  **refuses any other interface** unless you pass `--allow-remote`: a token over
+  plain HTTP is not enough on a network, so put TLS in front first.
 - **Repositories are mounted read-only** with `--cap-drop ALL` and
   `--security-opt no-new-privileges`, so a rule with a bad autofix cannot touch
   your working tree.
