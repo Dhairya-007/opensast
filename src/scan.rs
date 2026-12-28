@@ -21,6 +21,53 @@ pub struct ScanRequest {
     pub engines: Vec<EngineId>,
 }
 
+/// What a finished scan produced: the merged findings, and every engine that
+/// was meant to run and did not finish.
+pub struct ScanOutcome {
+    pub findings: Vec<Finding>,
+    /// `engine: reason`, one per failure. Non-empty means the results are
+    /// incomplete, and an incomplete scan cannot pass the gate.
+    pub failed: Vec<String>,
+}
+
+/// Decides a finished scan's status.
+///
+/// An engine that fails is not the same as an engine that found nothing, and
+/// until 0.3.0 the two looked identical: only a scan where *every* engine
+/// failed was an error, so one broken engine still let the gate pass. That is
+/// how SonarQube analysed nothing from 0.2.0 to 0.2.2 without a failing build.
+/// Now any failure fails the gate, whatever the remaining engines found.
+pub fn verdict(
+    requested: usize,
+    failed: &[String],
+    counts: &Counts,
+    gate: &crate::model::Gate,
+) -> ScanStatus {
+    if requested > 0 && failed.len() == requested {
+        ScanStatus::Error
+    } else if !failed.is_empty() {
+        ScanStatus::Failed
+    } else {
+        match gate.evaluate(counts) {
+            Ok(()) => ScanStatus::Passed,
+            Err(_) => ScanStatus::Failed,
+        }
+    }
+}
+
+/// The gate's reason for an incomplete scan, worded for the summary line.
+pub fn incomplete_reason(failed: &[String]) -> String {
+    let names: Vec<&str> = failed
+        .iter()
+        .map(|f| f.split(':').next().unwrap_or(f).trim())
+        .collect();
+    format!(
+        "quality gate failed: {} engine(s) did not finish ({}), so the results are incomplete",
+        failed.len(),
+        names.join(", ")
+    )
+}
+
 /// Derives a SonarQube-safe project key from a directory name.
 pub fn project_key(name: &str) -> String {
     let key: String = name
@@ -42,13 +89,13 @@ pub fn project_key(name: &str) -> String {
 }
 
 /// Runs a full scan, streaming progress into the store so the dashboard can
-/// follow along. Returns the merged findings.
+/// follow along. Returns the merged findings and any engine that failed.
 pub async fn run(
     store: &Store,
     cfg: &Config,
     req: ScanRequest,
     scan_id: &str,
-) -> Result<Vec<Finding>> {
+) -> Result<ScanOutcome> {
     let log = |msg: &str| {
         let store = store.clone();
         let id = scan_id.to_string();
@@ -114,10 +161,22 @@ pub async fn run(
 
     let mut all: Vec<Finding> = vec![];
     let mut failures: Vec<String> = vec![];
+    // Engines that had nothing to do. They count toward neither success nor
+    // failure, so "every engine failed" is measured against the ones that ran.
+    let mut skipped = 0usize;
 
     // SonarQube first: it is the slowest and the one most likely to need setup,
     // so surfacing its problems early is kinder than failing at the end.
-    if req.engines.contains(&EngineId::Sonar) {
+    //
+    // A SonarQube that was never provisioned is skipped, not failed: no token
+    // means `opensast up` never ran, which is the documented way to use the
+    // other engines in a throwaway CI runner. A token with no server behind it
+    // is a broken installation, and fails the gate.
+    let sonar_wanted = req.engines.contains(&EngineId::Sonar);
+    if sonar_wanted && cfg.sonar_token.is_none() {
+        log("skipping sonar (not set up: run `opensast up` to enable it)").await;
+        skipped += 1;
+    } else if sonar_wanted {
         log("running SonarQube analysis").await;
         match run_sonar(cfg, &req.project, &source, &out_dir, &survey).await {
             Ok(found) => {
@@ -139,6 +198,7 @@ pub async fn run(
                 id.as_str()
             ))
             .await;
+            skipped += 1;
             continue;
         }
         log(&format!("running {}", id.as_str())).await;
@@ -216,16 +276,14 @@ pub async fn run(
     attach_snippets(&source, &mut merged);
     store.save_findings(scan_id, &merged).await?;
 
-    // A scan where every engine failed is an error, not a clean bill of health.
-    let status = if failures.len() == req.engines.len() && !req.engines.is_empty() {
-        ScanStatus::Error
-    } else {
-        let counts = Counts::from_findings(&merged);
-        match cfg.gate.evaluate(&counts) {
-            Ok(()) => ScanStatus::Passed,
-            Err(_) => ScanStatus::Failed,
-        }
-    };
+    // A scan where every engine failed is an error, not a clean bill of health;
+    // one where any engine failed is incomplete, and cannot pass.
+    let ran = req.engines.len() - skipped;
+    let counts = Counts::from_findings(&merged);
+    let status = verdict(ran, &failures, &counts, &cfg.gate);
+    if !failures.is_empty() && status != ScanStatus::Error {
+        tracing::warn!("{}", incomplete_reason(&failures));
+    }
     let message = (!failures.is_empty()).then(|| failures.join("; "));
     store
         .set_status(scan_id, status, message.as_deref())
@@ -237,7 +295,10 @@ pub async fn run(
     if status == ScanStatus::Error {
         anyhow::bail!("every engine failed: {}", failures.join("; "));
     }
-    Ok(merged)
+    Ok(ScanOutcome {
+        findings: merged,
+        failed: failures,
+    })
 }
 
 async fn run_sonar(
@@ -521,6 +582,47 @@ mod tests {
         x.rule_id = rule.into();
         x.fingerprint = format!("{rule}-{line}");
         x
+    }
+
+    #[test]
+    fn one_failed_engine_fails_the_gate_even_with_nothing_found() {
+        // The 0.2.0–0.2.2 failure: SonarQube errored, the other engines found
+        // nothing at or above the gate, and the scan passed.
+        let gate = crate::model::Gate::fail_at_or_above(Severity::Critical);
+        let clean = Counts::default();
+        let failed = vec!["sonar: Name or service not known".to_string()];
+        assert_eq!(verdict(7, &failed, &clean, &gate), ScanStatus::Failed);
+        assert_eq!(verdict(7, &[], &clean, &gate), ScanStatus::Passed);
+    }
+
+    #[test]
+    fn every_engine_failing_is_an_error_not_a_gate_failure() {
+        let gate = crate::model::Gate::fail_at_or_above(Severity::Critical);
+        let failed = vec!["semgrep: x".to_string(), "trivy: y".to_string()];
+        assert_eq!(
+            verdict(2, &failed, &Counts::default(), &gate),
+            ScanStatus::Error
+        );
+    }
+
+    #[test]
+    fn findings_over_the_limit_still_fail_a_complete_scan() {
+        let gate = crate::model::Gate::fail_at_or_above(Severity::Critical);
+        let counts = Counts {
+            critical: 1,
+            ..Counts::default()
+        };
+        assert_eq!(verdict(3, &[], &counts, &gate), ScanStatus::Failed);
+    }
+
+    #[test]
+    fn the_incomplete_reason_names_the_engines_not_their_errors() {
+        let r = incomplete_reason(&[
+            "sonar: SonarQube is not responding".into(),
+            "trivy: timed out after 20 minutes".into(),
+        ]);
+        assert!(r.contains("2 engine(s)"), "{r}");
+        assert!(r.contains("(sonar, trivy)"), "{r}");
     }
 
     #[test]

@@ -89,15 +89,16 @@ Light, dark and system themes. The dashboard is served from the binary, binds to
 $ opensast engines
 SonarQube Community Edition provides the base analysis. These fill its gaps:
 
-  [x] sonar     Bugs, vulnerabilities and security hotspots across 20+ languages.
-  [x] semgrep   Taint-tracking security rules (injection, SSRF, deserialization) that Community Edition does not ship.
-  [x] gitleaks  Hardcoded secrets and credentials, including the full git history when one is present.
-  [x] trivy     Known-vulnerable dependencies (CVEs) and insecure infrastructure-as-code.
-  [x] osv       Lockfile vulnerabilities resolved against the OSV database, across every ecosystem it knows.
-  [x] checkov   Infrastructure-as-code and CI workflow misconfiguration, across every framework it parses.
+  [x] sonar      Bugs, vulnerabilities and security hotspots across 20+ languages.
+  [x] semgrep    Taint-tracking security rules (injection, SSRF, deserialization) that Community Edition does not ship.
+  [x] gitleaks   Hardcoded secrets and credentials, including the full git history when one is present.
+  [x] trivy      Known-vulnerable dependencies (CVEs) and insecure infrastructure-as-code.
+  [x] osv        Lockfile vulnerabilities resolved against the OSV database, across every ecosystem it knows.
+  [x] checkov    Infrastructure-as-code and CI workflow misconfiguration, across every framework it parses.
+  [x] trufflehog Credentials in shapes no vendor defines: connection strings, generic tokens, private keys.
 ```
 
-`sonar` needs the server running (`opensast up`); the other five work on their own, which is what makes OpenSAST usable in a throwaway CI runner.
+`sonar` needs the server running (`opensast up`); the other six work on their own, which is what makes OpenSAST usable in a throwaway CI runner. Where `opensast up` has never run, `sonar` is skipped and the scan says so.
 
 ### A bill of materials from the same tree
 
@@ -142,7 +143,7 @@ one result set, one quality gate.
   the backlog.
 - **Findings are categorized** as secret, dependency, misconfiguration or code,
   which is what makes correlation across differently-named rules possible.
-- **One severity scale.** Four engines, four different scales, normalized to
+- **One severity scale.** Seven engines, seven different scales, normalized to
   five levels. Semgrep rules with high impact *and* high confidence get promoted;
   Sonar's newer per-quality `impacts` are preferred over the legacy severity.
 - **Remediation is kept.** When engines disagree in severity, the more severe
@@ -249,6 +250,8 @@ the analysis token, in `.opensast/config.json` (mode 600).
 
 | Command | What it does |
 | --- | --- |
+| `opensast setup` | First-time setup: pull every analyzer image, then run `up` |
+| `opensast pull` | Pull or update the analyzer images |
 | `opensast up` | Start SonarQube and its database, wait for readiness, change the default password, mint an analysis token |
 | `opensast down [--volumes]` | Stop the stack. `--volumes` also erases all SonarQube history |
 | `opensast scan <path>` | Scan a directory. Exits 1 if the quality gate fails |
@@ -256,6 +259,7 @@ the analysis token, in `.opensast/config.json` (mode 600).
 | `opensast scans` | List recorded scans |
 | `opensast report <id> --format sarif\|html` | Re-export a stored scan |
 | `opensast sbom <path> [--format cyclonedx\|spdx]` | Write a bill of materials |
+| `opensast explain <scan-id>` | Ask Claude what the worst findings mean and how to fix them (needs `ANTHROPIC_API_KEY`) |
 | `opensast engines` | Show what each engine contributes |
 | `opensast languages` | Show what can be said about each language, and where it is thinner |
 | `opensast precommit` | Check staged content for secrets. Exits 1 to block a commit |
@@ -266,6 +270,7 @@ Useful flags on `scan`:
 
 ```bash
 opensast scan . --engines semgrep,trivy      # subset of engines
+                                             # (a failed engine fails the gate)
 opensast scan . --sarif out.sarif            # write SARIF
 opensast scan . --html report.html           # write HTML
 opensast scan . --no-gate                    # report but always exit 0
@@ -330,7 +335,7 @@ If you use the [pre-commit framework](https://pre-commit.com):
 ```yaml
 repos:
   - repo: https://github.com/Dhairya-007/opensast
-    rev: v0.1.0
+    rev: v0.2.3
     hooks:
       - id: opensast-secrets
 ```
@@ -478,12 +483,13 @@ jobs:
           # gitleaks scans history; without this it only sees one commit.
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo install --git https://github.com/Dhairya-007/opensast
+      # The release binary, checked against its SHA-256. No toolchain needed.
+      - run: curl -fsSL https://raw.githubusercontent.com/Dhairya-007/opensast/main/install.sh | sh
+      - run: echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      # SonarQube needs a server; skip it in CI and run the three engines that
-      # do not, or point --engines at a long-lived SonarQube instance instead.
-      - run: opensast scan . --engines semgrep,gitleaks,trivy --sarif results.sarif
+      # No `opensast up` here, so SonarQube is skipped and the six engines that
+      # need no server run. An engine that fails, fails the gate.
+      - run: opensast scan . --sarif results.sarif
         continue-on-error: true
 
       - uses: github/codeql-action/upload-sarif@v3
@@ -583,9 +589,12 @@ opensast scan ~/code/api
    │                 (joins the Compose network)           compute-engine task,
    │                                                       then read issues +
    │                                                       security hotspots
-   ├─ Semgrep  ──┐
-   ├─ gitleaks ──┼─ container per engine, /src read-only, report into /out
-   └─ Trivy    ──┘
+   ├─ Semgrep    ──┐
+   ├─ gitleaks   ──┤
+   ├─ Trufflehog ──┤
+   ├─ Trivy      ──┼─ container per engine, /src read-only, report into /out
+   ├─ OSV        ──┤
+   └─ Checkov    ──┘
           │
           ▼
     merge by fingerprint ──► normalize severity ──► attach code snippets
@@ -597,12 +606,13 @@ opensast scan ~/code/api
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md). Adding an engine means implementing one
-trait with four methods — `src/engines.rs` has three worked examples.
+trait with four methods — `src/engines.rs` has six worked examples.
 
 ## License
 
 [Apache-2.0](LICENSE).
 
-OpenSAST is not affiliated with or endorsed by SonarSource, Semgrep Inc., Gitleaks
-or Aqua Security. "SonarQube" is a trademark of SonarSource SA; this project
+OpenSAST is not affiliated with or endorsed by SonarSource, Semgrep Inc., Gitleaks,
+Aqua Security, Google (OSV-Scanner), Palo Alto Networks (Checkov), Truffle
+Security or Anthropic. "SonarQube" is a trademark of SonarSource SA; this project
 orchestrates the Community Edition, it does not modify or redistribute it.

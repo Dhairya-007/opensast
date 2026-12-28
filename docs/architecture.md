@@ -1,7 +1,7 @@
 # Architecture
 
 OpenSAST is a coordinator. It runs analyzers that already exist, in containers,
-and spends its own effort on the part none of them do: turning four incompatible
+and spends its own effort on the part none of them do: turning seven incompatible
 result sets into one list a person can act on.
 
 ## The pipeline
@@ -37,7 +37,7 @@ opensast scan ~/code/api
 
 ## Why these boundaries
 
-**Containers, not local installs.** Four analyzers in four languages, each with
+**Containers, not local installs.** Seven analyzers in Java, Python and Go, each with
 its own toolchain. Requiring users to install Python, Go and a JRE correctly is
 the fastest way to make a tool unusable. The cost is a Docker dependency and a
 slow first run.
@@ -97,7 +97,7 @@ hide real findings. There is a test asserting exactly that.
 
 ## Severity
 
-Four engines, four scales, normalized to five levels. The mappings are not
+Seven engines, seven scales, normalized to five levels. The mappings are not
 arbitrary and each is commented at its site:
 
 | Source | Mapping |

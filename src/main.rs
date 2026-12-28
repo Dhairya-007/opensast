@@ -431,13 +431,20 @@ async fn real_main() -> Result<()> {
             let scan_id = record.id.clone();
             store.create_scan(&record).await?;
 
-            let findings = scan::run(&store, &cfg, req, &scan_id).await?;
+            let outcome = scan::run(&store, &cfg, req, &scan_id).await?;
+            let findings = outcome.findings;
             let scan_row = store
                 .scan(&scan_id)
                 .await?
                 .context("scan vanished from the database")?;
 
-            let gate_result = cfg.gate.evaluate(&scan_row.counts);
+            // An engine that did not finish fails the gate before any count is
+            // read: a clean result from an incomplete scan is not clean.
+            let gate_result = if outcome.failed.is_empty() {
+                cfg.gate.evaluate(&scan_row.counts)
+            } else {
+                Err(scan::incomplete_reason(&outcome.failed))
+            };
 
             if json {
                 // Stable shape for scripts: scan metadata, the gate verdict and
@@ -447,6 +454,7 @@ async fn real_main() -> Result<()> {
                     "gate": {
                         "passed": gate_result.is_ok(),
                         "reason": gate_result.as_ref().err(),
+                        "failed_engines": outcome.failed,
                     },
                     "findings": findings,
                 });
@@ -543,7 +551,7 @@ async fn real_main() -> Result<()> {
                 };
                 let on = cfg.engines.iter().any(|e| e == id.as_str());
                 println!(
-                    "  [{}] {:<9} {}",
+                    "  [{}] {:<10} {}",
                     if on { "x" } else { " " },
                     id.as_str(),
                     purpose
@@ -1023,7 +1031,9 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
         );
     }
     if let Some(msg) = &scan_row.message {
-        println!("\x1b[33mnote:\x1b[0m {msg}");
+        // Every message a finished scan carries is an engine that failed, and
+        // a yellow "note" read as advice rather than as missing results.
+        println!("\x1b[31mengine failure:\x1b[0m {msg}");
     }
 
     // Only the top of the list; the full set is in the dashboard and reports.
@@ -1050,7 +1060,7 @@ fn print_summary(scan_row: &model::Scan, findings: &[model::Finding]) {
                 ""
             };
             println!(
-                "  \x1b[1m{:<8}\x1b[0m {:<9} {}{}\n           {} \x1b[2m({})\x1b[0m",
+                "  \x1b[1m{:<8}\x1b[0m {:<10} {}{}\n           {} \x1b[2m({})\x1b[0m",
                 f.severity.as_str(),
                 f.engine.as_str(),
                 truncate(&f.title, 90),
