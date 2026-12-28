@@ -63,6 +63,7 @@ function fire(promise, what) {
 
 async function api(path, options) {
   const res = await fetch(path, options);
+  if (res.status === 401) $('auth-banner').hidden = false;
   let body = null;
   try { body = await res.json(); } catch { /* 204 and friends */ }
   if (!res.ok) throw new Error((body && body.error) || `${res.status} ${res.statusText}`);
@@ -1564,8 +1565,28 @@ $('add-form').addEventListener('submit', async (ev) => {
   }
 });
 
+/**
+ * `opensast serve` prints a link ending in `#token=…`. The fragment never
+ * reaches the server, so the token is not in any request line or log; here it
+ * is traded once for an HttpOnly session cookie, which plain links such as the
+ * report downloads then carry. It is removed from the address bar first, so it
+ * is not left in history or handed to the hash router.
+ */
+async function openSession() {
+  const m = /(?:^#|&)token=([A-Za-z0-9_-]{16,128})(?:&|$)/.exec(location.hash);
+  if (!m) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  const res = await fetch('/api/session', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token: m[1] }),
+  });
+  if (!res.ok) $('auth-banner').hidden = false;
+}
+
 fire(
   (async function boot() {
+    await openSession();
     initTheme();
     setTab('findings');
     await Promise.all([refreshAuth(), refreshImages(), refreshScans()]);

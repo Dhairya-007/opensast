@@ -271,6 +271,13 @@ button, input { font: inherit; color: inherit; }
 .rail-sep { height: 1px; background: var(--line-soft); margin: 8px 4px; }
 
 .content { padding: 24px 26px 72px; min-width: 0; }
+.auth-banner {
+  padding: 10px 16px;
+  background: var(--critical);
+  color: #fff;
+  font-size: 13px;
+}
+.auth-banner code { font-family: var(--mono); font-size: 12px; }
 @media (max-width: 560px) { .content { padding: 18px 16px 48px; } }
 
 .page-head { margin-bottom: 18px; }

@@ -58,6 +58,10 @@ pub struct Config {
     /// 2 GB. A CI runner with cores to spare is where to raise it.
     #[serde(default = "default_jobs")]
     pub jobs: usize,
+    /// The dashboard's access token, generated on first `serve`.
+    /// `OPENSAST_TOKEN` overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serve_token: Option<String>,
 }
 
 fn default_jobs() -> usize {
@@ -189,6 +193,7 @@ impl Default for Config {
             exclude_paths: default_exclude_paths(),
             licenses: LicensePolicy::default(),
             jobs: default_jobs(),
+            serve_token: None,
         }
     }
 }
