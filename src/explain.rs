@@ -147,6 +147,7 @@ mod tests {
             suppressed: false,
             category: Category::Code,
             deep_link: None,
+            package: None,
         }
     }
 

@@ -168,8 +168,8 @@ impl Store {
                 "INSERT OR REPLACE INTO findings
                  (scan_id, fingerprint, engine, also, rule_id, title, description, severity,
                   file, line, end_line, cwe, owasp, remediation, snippet, reference, suppressed,
-                  category, deep_link)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                  category, deep_link, package)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)",
             )?;
             for f in findings {
                 stmt.execute(params![
@@ -196,6 +196,9 @@ impl Store {
                     f.suppressed,
                     f.category.as_str(),
                     f.deep_link,
+                    f.package
+                        .as_ref()
+                        .and_then(|p| serde_json::to_string(p).ok()),
                 ])?;
             }
         }
@@ -208,7 +211,7 @@ impl Store {
         let mut stmt = c.prepare(
             "SELECT fingerprint, engine, also, rule_id, title, description, severity, file,
                     line, end_line, cwe, owasp, remediation, snippet, reference, suppressed,
-                    category, deep_link
+                    category, deep_link, package
              FROM findings WHERE scan_id=?1",
         )?;
         let mut out = stmt
@@ -238,6 +241,11 @@ impl Store {
                     suppressed: r.get(15)?,
                     category: Category::parse(&r.get::<_, String>(16)?),
                     deep_link: r.get(17)?,
+                    // JSON in one column: the shape may grow, and a column per
+                    // field would need a migration each time it does.
+                    package: r
+                        .get::<_, Option<String>>(18)?
+                        .and_then(|j| serde_json::from_str(&j).ok()),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -466,6 +474,7 @@ fn migrate(c: &Connection) -> Result<()> {
         ("findings", "suppressed", "INTEGER NOT NULL DEFAULT 0"),
         ("findings", "category", "TEXT NOT NULL DEFAULT 'code'"),
         ("findings", "deep_link", "TEXT"),
+        ("findings", "package", "TEXT"),
     ] {
         if !has_column(c, table, column)? {
             c.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {decl};"))?;
@@ -561,6 +570,7 @@ CREATE TABLE IF NOT EXISTS findings (
     suppressed  INTEGER NOT NULL DEFAULT 0,
     category    TEXT NOT NULL DEFAULT 'code',
     deep_link   TEXT,
+    package     TEXT,
     PRIMARY KEY (scan_id, fingerprint)
 );
 CREATE INDEX IF NOT EXISTS findings_scan ON findings(scan_id);
@@ -588,6 +598,35 @@ mod tests {
 
     /// Reproduces the upgrade path: a database created before `suppressed`
     /// existed must gain the column rather than fail every query.
+    #[tokio::test]
+    async fn package_data_survives_the_database() {
+        let dir = std::env::temp_dir().join(format!("opensast-pkg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir).unwrap();
+        let scan = crate::scan::new_scan(&crate::scan::ScanRequest {
+            project: "p".into(),
+            path: dir.clone(),
+            engines: vec![EngineId::Trivy],
+            baseline: None,
+        });
+        store.create_scan(&scan).await.unwrap();
+        let mut f: Finding = serde_json::from_value(serde_json::json!({
+            "fingerprint": "fp", "engine": "trivy", "rule_id": "CVE-1", "title": "t",
+            "severity": "high", "file": "requirements.txt", "line": 0, "category": "dependency",
+            "package": {"name": "django", "version": "2.2.0", "ecosystem": "pip",
+                        "fixed": ["2.2.28", "3.2.13"]}
+        }))
+        .unwrap();
+        f.suppressed = false;
+        store.save_findings(&scan.id, &[f]).await.unwrap();
+        let back = store.findings(&scan.id).await.unwrap();
+        let p = back[0].package.as_ref().expect("package read back");
+        assert_eq!(p.name, "django");
+        assert_eq!(p.fixed, vec!["2.2.28", "3.2.13"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn migrates_a_database_missing_a_later_column() {
         let dir = std::env::temp_dir().join(format!("opensast-migrate-{}", std::process::id()));

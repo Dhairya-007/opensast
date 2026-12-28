@@ -232,6 +232,9 @@ pre {{ background:var(--card); border:1px solid var(--line); border-radius:8px; 
   overflow-x:auto; font-size:.8rem; margin:.5rem 0; }}
 .loc code {{ font-size:.8rem; word-break:break-all; }}
 .ln {{ color:var(--muted); }}
+h2 {{ font-size:1.05rem; margin:2rem 0 .5rem; }}
+.upgrades td {{ padding:.5rem .6rem; font-size:.875rem; }}
+.upgrades code {{ font-size:.8rem; }}
 .clean {{ border:1px solid var(--line); border-radius:12px; padding:2rem; text-align:center; background:var(--card); }}
 </style></head>
 <body><main>
@@ -244,7 +247,7 @@ pre {{ background:var(--card); border:1px solid var(--line); border-radius:8px; 
   <div class="stat"><b>{low}</b><span>Low</span></div>
   <div class="stat"><b>{info}</b><span>Info</span></div>
 </div>
-{body}
+{upgrades}{body}
 </main></body></html>"#,
         project = escape(&scan.project),
         total = c.total(),
@@ -256,6 +259,7 @@ pre {{ background:var(--card); border:1px solid var(--line); border-radius:8px; 
         } else {
             format!(" · {}", escape(&scan.languages.join(", ")))
         },
+        upgrades = upgrades_section(findings),
         crit = c.critical,
         high = c.high,
         med = c.medium,
@@ -269,6 +273,36 @@ pre {{ background:var(--card); border:1px solid var(--line); border-radius:8px; 
                 "<table><thead><tr><th>Severity</th><th>Engine</th><th>Finding</th><th>Location</th></tr></thead><tbody>{rows}</tbody></table>"
             )
         },
+    )
+}
+
+/// The fix plan as a table above the findings: what to upgrade first, before
+/// the advisories one by one.
+fn upgrades_section(findings: &[Finding]) -> String {
+    let plan: Vec<_> = crate::fixes::plan(findings)
+        .into_iter()
+        .filter(|u| u.to.is_some())
+        .collect();
+    if plan.is_empty() {
+        return String::new();
+    }
+    let mut rows = String::new();
+    for u in &plan {
+        rows.push_str(&format!(
+            r#"<tr><td><span class="pill {sev}">{sev}</span></td><td><strong>{pkg}</strong></td><td><code>{from}</code> → <code>{to}</code></td><td>{n}</td><td class="loc"><code>{files}</code></td></tr>"#,
+            sev = u.worst.as_str(),
+            pkg = escape(&u.package),
+            from = escape(&u.from),
+            to = escape(u.to.as_deref().unwrap_or("")),
+            n = u.fixes.len(),
+            files = escape(&u.files.join(", ")),
+        ));
+    }
+    format!(
+        "<h2>Upgrades</h2><p>{n} upgrade{s} that fix the dependency findings below. Each version is the lowest the engines report as fixing every advisory on that package's release line.</p>\
+         <table class=\"upgrades\"><thead><tr><th>Worst</th><th>Package</th><th>Upgrade</th><th>Fixes</th><th>Where</th></tr></thead><tbody>{rows}</tbody></table><h2>Findings</h2>",
+        n = plan.len(),
+        s = if plan.len() == 1 { "" } else { "s" },
     )
 }
 
@@ -297,6 +331,7 @@ mod tests {
             suppressed: false,
             category: crate::model::Category::Secret,
             deep_link: None,
+            package: None,
         };
         f.compute_fingerprint();
         let scan = Scan {

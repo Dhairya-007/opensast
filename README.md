@@ -100,6 +100,30 @@ SonarQube Community Edition provides the base analysis. These fill its gaps:
 
 `sonar` needs the server running (`opensast up`); the other six work on their own, which is what makes OpenSAST usable in a throwaway CI runner. Where `opensast up` has never run, `sonar` is skipped and the scan says so.
 
+### What to upgrade, not just what is wrong
+
+Sixty-eight advisories on three packages are three decisions, not sixty-eight.
+`opensast fixes` turns the dependency findings into one line per package, with
+the lowest version that fixes every advisory on it:
+
+```console
+$ opensast fixes
+3 upgrade(s) fix 6 advisories in payments-api — 1 more has no published fix
+
+  Django    2.2.0  → 2.2.28       fixes   3  (2 critical, 1 medium)  requirements.txt
+  PyYAML    5.1    → 5.4          fixes   1  (1 critical)  requirements.txt
+  requests  2.19.0 → 2.31.0       fixes   2  (1 high, 1 medium)  requirements.txt
+
+no fix published yet — check whether your code reaches these:
+  PyYAML    5.1      CVE-2099-0001
+```
+
+Where a fix was backported, the target stays on your release line: Django
+2.2.0 is pointed at 2.2.28, not 4.0.4. Trivy and OSV each contribute the fixed
+versions they know, accepted findings are left out, and the same version
+pinned in two lockfiles is one line. The scan summary points at the plan, the
+HTML report opens with it, and `--json` carries it as `upgrades`.
+
 ### A bill of materials from the same tree
 
 ```console
@@ -257,6 +281,7 @@ the analysis token, in `.opensast/config.json` (mode 600).
 | `opensast scan <path>` | Scan a directory. Exits 1 if the quality gate fails |
 | `opensast serve [--bind ADDR]` | Serve the dashboard |
 | `opensast scans` | List recorded scans |
+| `opensast fixes [<id>] [--json]` | Plan dependency upgrades from a scan: one line per package, with the version that fixes it |
 | `opensast report <id> --format sarif\|html` | Re-export a stored scan |
 | `opensast sbom <path> [--format cyclonedx\|spdx]` | Write a bill of materials |
 | `opensast explain <scan-id>` | Ask Claude what the worst findings mean and how to fix them (needs `ANTHROPIC_API_KEY`) |

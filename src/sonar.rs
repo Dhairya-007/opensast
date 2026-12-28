@@ -647,6 +647,7 @@ impl Sonar {
                         urlencode(hk)
                     )
                 }),
+                package: None,
             };
             // A hotspot is security-sensitive code to review, not a credential.
             f.category = Category::Code;
@@ -684,6 +685,7 @@ fn issue_to_finding(i: &Value, project_key: &str, base: &str) -> Finding {
         suppressed: false,
         category: categorize(i["rule"].as_str().unwrap_or_default()),
         deep_link: None,
+        package: None,
     };
     if let Some(effort) = i["effort"].as_str() {
         f.remediation = Some(format!("SonarQube estimates about {effort} to fix."));
