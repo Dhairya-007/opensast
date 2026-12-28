@@ -468,7 +468,7 @@ repos:
 
 ## Mobile apps
 
-An Android, iOS, Flutter or React Native tree is recognised by the files its toolchain requires — `AndroidManifest.xml`, `gradlew`, `Info.plist`, `Podfile`, `pubspec.yaml`, `metro.config.js` — not by counting `.kt` or `.swift` files, which are written for servers too. When those markers are there, Semgrep also runs the mobile rule packs (`p/mobsfscan`, `p/kotlin`, `p/swift`, `p/react-native`).
+An Android, iOS, Flutter or React Native tree is recognised by the files its toolchain requires — `AndroidManifest.xml`, `gradlew`, `Info.plist`, `Podfile`, `pubspec.yaml`, `metro.config.js` — not by counting `.kt` or `.swift` files, which are written for servers too. When those markers are there, Semgrep also runs the mobile rule packs: `p/mobsfscan` with `p/kotlin` for Android and `p/swift` for iOS, and `p/react` for React Native. The registry has no Dart or Flutter pack, so a Flutter app's own code is read by the general packs, and its Android and iOS sides by the ones above.
 
 Those packs read code well, but say nothing about the files that configure the platform itself — the Android manifest and the iOS `Info.plist`, where an app declares whether it trusts plain HTTP, ships debuggable, or exempts a domain from App Transport Security. OpenSAST carries eight rules for those:
 

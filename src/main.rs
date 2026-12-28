@@ -868,7 +868,7 @@ async fn real_main() -> Result<()> {
                             "  Trivy database: {}",
                             if m.trivy_db { "yes" } else { "no" }
                         );
-                        let eco = offline::osv_ecosystems(&off);
+                        let eco = &m.osv_ecosystems;
                         println!(
                             "  OSV databases:  {}",
                             if eco.is_empty() {

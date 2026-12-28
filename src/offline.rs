@@ -249,6 +249,9 @@ pub fn freshness_note(offline: &Path) -> Option<String> {
 /// OSV keeps one database per ecosystem and only fetches those it sees.
 pub async fn prepare(cfg: &Config, state_dir: &Path, tree: Option<&Path>) -> Result<Manifest> {
     let offline = dir(state_dir);
+    // The databases inside are opened to the analyzers when mounted; this
+    // directory keeps other users on the host out of them.
+    crate::docker::private_dir(&offline)?;
     for sub in ["semgrep", "trivy", "osv"] {
         std::fs::create_dir_all(offline.join(sub))?;
     }
@@ -278,25 +281,16 @@ pub async fn prepare(cfg: &Config, state_dir: &Path, tree: Option<&Path>) -> Res
         let file = pack_file(&pack).expect("filtered to remote packs");
         let url = pack_url(&pack);
         println!("fetching Semgrep pack {pack}");
-        let body = client
-            .get(&url)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .with_context(|| format!("downloading {url}"))?
-            .text()
-            .await?;
-        // A login page or an error document must not be cached as rules.
-        if !body.trim_start().starts_with("rules:") {
-            bail!("{url} did not return Semgrep rules");
-        }
+        let body = fetch_pack(&client, &url).await?;
         std::fs::write(offline.join("semgrep").join(&file), body)?;
         manifest.semgrep_packs.push(pack);
     }
 
     // 3. Trivy's vulnerability and Java databases.
-    let scratch = std::env::temp_dir().join(format!("opensast-offline-{}", std::process::id()));
-    std::fs::create_dir_all(&scratch)?;
+    let parent = std::env::temp_dir().join(format!("opensast-offline-{}", std::process::id()));
+    crate::docker::private_dir(&parent)?;
+    let scratch = parent.join("out");
+    crate::docker::analyzer_writable(&scratch)?;
     for which in ["--download-db-only", "--download-java-db-only"] {
         println!("downloading Trivy database ({which})");
         let out = docker::run_scanner(ContainerRun {
@@ -359,13 +353,81 @@ pub async fn prepare(cfg: &Config, state_dir: &Path, tree: Option<&Path>) -> Res
                 out.stderr.trim()
             );
         }
+        // What OSV saw, from its own report: the databases it wrote belong to
+        // the container's user, so the host may not be able to list them.
+        if let Ok(text) = std::fs::read_to_string(scratch.join("osv-prepare.json")) {
+            for e in ecosystems_in_report(&text) {
+                if !manifest.osv_ecosystems.contains(&e) {
+                    manifest.osv_ecosystems.push(e);
+                }
+            }
+        }
     }
-    manifest.osv_ecosystems = osv_ecosystems(&offline);
-    let _ = std::fs::remove_dir_all(&scratch);
+    for e in osv_ecosystems(&offline) {
+        if !manifest.osv_ecosystems.contains(&e) {
+            manifest.osv_ecosystems.push(e);
+        }
+    }
+    manifest.osv_ecosystems.sort();
+    let _ = std::fs::remove_dir_all(&parent);
 
     manifest.prepared_at = crate::now();
     manifest.save(&offline)?;
     Ok(manifest)
+}
+
+/// Downloads one pack, retrying what looks transient.
+///
+/// The registry answers a burst of requests with a page that is not rules
+/// now and then: preparation fetches several packs back to back, and CI saw
+/// it on the fifth. Anything that is not rules after three tries is an error
+/// that shows what came back, never something cached as rules.
+async fn fetch_pack(client: &reqwest::Client, url: &str) -> Result<String> {
+    let mut last = String::new();
+    for attempt in 0..3u64 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(2 * attempt)).await;
+        }
+        match client
+            .get(url)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+        {
+            Ok(r) => {
+                let body = r.text().await.unwrap_or_default();
+                if body.trim_start().starts_with("rules:") {
+                    return Ok(body);
+                }
+                last = body
+                    .chars()
+                    .take(120)
+                    .collect::<String>()
+                    .replace('\n', " ");
+            }
+            // A 404 is not going to change on a retry.
+            Err(e) if e.status() == Some(reqwest::StatusCode::NOT_FOUND) => {
+                bail!("{url} does not exist in the Semgrep registry")
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    bail!("{url} did not return Semgrep rules after 3 tries; it returned: {last}")
+}
+
+/// The package ecosystems in an OSV-Scanner JSON report.
+fn ecosystems_in_report(text: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
+    let mut out: Vec<String> = v["results"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|r| r["packages"].as_array().into_iter().flatten())
+        .filter_map(|p| p["package"]["ecosystem"].as_str().map(String::from))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
 }
 
 /// The ecosystems OSV has a database for: one directory each, holding all.zip.
@@ -515,6 +577,16 @@ mod tests {
             adapt(id, &mut p, &off).unwrap();
             assert_eq!(p.network, None, "{id:?}");
         }
+    }
+
+    #[test]
+    fn ecosystems_are_read_from_what_osv_reported() {
+        let report = r#"{"results":[{"packages":[
+            {"package":{"name":"django","ecosystem":"PyPI"}},
+            {"package":{"name":"lodash","ecosystem":"npm"}},
+            {"package":{"name":"flask","ecosystem":"PyPI"}}]}]}"#;
+        assert_eq!(ecosystems_in_report(report), vec!["PyPI", "npm"]);
+        assert!(ecosystems_in_report("not json").is_empty());
     }
 
     #[test]

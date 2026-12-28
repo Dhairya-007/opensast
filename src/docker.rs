@@ -130,12 +130,45 @@ pub struct ContainerRun<'a> {
     pub mounts: Vec<(std::path::PathBuf, String)>,
 }
 
+/// Makes a directory that is mounted into an analyzer writable by the
+/// analyzer's own user.
+///
+/// Semgrep, Trivy and OSV-Scanner run as non-root users inside their images,
+/// so a directory this process created (mode 0755, owned by the host user)
+/// is read-only to them. Docker Desktop remaps ownership and hides this; on
+/// Linux it failed every one of those engines with `permission denied`. The
+/// directory is opened up, not its parent: the per-scan scratch directory is
+/// 0700 (`private_dir`), so no other user on the host can reach inside it,
+/// and a container sees only its own mount.
+pub fn analyzer_writable(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o777))
+            .with_context(|| format!("opening {} to the analyzer", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Creates a directory only this user can enter.
+pub fn private_dir(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("restricting {}", dir.display()))?;
+    }
+    Ok(())
+}
+
 pub async fn run_scanner(run: ContainerRun<'_>) -> Result<Output> {
     let source = run
         .source
         .canonicalize()
         .with_context(|| format!("resolving {}", run.source.display()))?;
-    std::fs::create_dir_all(run.out_dir)?;
+    analyzer_writable(run.out_dir)?;
     let out_dir = run.out_dir.canonicalize()?;
 
     let mut args = argv(&["run", "--rm"]);
@@ -151,7 +184,7 @@ pub async fn run_scanner(run: ContainerRun<'_>) -> Result<Output> {
     args.push("-v".into());
     args.push(format!("{}:/out", out_dir.display()));
     for (host, inside) in &run.mounts {
-        std::fs::create_dir_all(host)?;
+        analyzer_writable(host)?;
         let host = host.canonicalize()?;
         args.push("-v".into());
         args.push(format!("{}:{inside}", host.display()));
@@ -416,4 +449,32 @@ pub async fn stack_down(volumes: bool) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn analyzers_can_write_their_mount_and_no_one_else_reaches_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let parent = std::env::temp_dir().join(format!("opensast-perm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        private_dir(&parent).unwrap();
+        let mount = parent.join("semgrep");
+        analyzer_writable(&mount).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode(&parent),
+            0o700,
+            "other host users must not enter the scratch dir"
+        );
+        assert_eq!(
+            mode(&mount),
+            0o777,
+            "a non-root analyzer must be able to write its report"
+        );
+        let _ = std::fs::remove_dir_all(&parent);
+    }
 }
