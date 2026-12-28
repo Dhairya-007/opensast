@@ -385,6 +385,7 @@ the analysis token, in `.opensast/config.json` (mode 600).
 | `opensast languages` | Show what can be said about each language, and where it is thinner |
 | `opensast precommit` | Check staged content for secrets. Exits 1 to block a commit |
 | `opensast hook install\|uninstall` | Manage the git pre-commit hook |
+| `opensast offline prepare [<path>]` / `status` | Fetch everything a `--offline` scan needs, or show what is prepared |
 | `opensast doctor` | Diagnose Docker, SonarQube, token and image state |
 
 Useful flags on `scan`:
@@ -467,7 +468,7 @@ repos:
 
 ## Mobile apps
 
-An Android, iOS, Flutter or React Native tree is recognised by the files its toolchain requires — `AndroidManifest.xml`, `gradlew`, `Info.plist`, `Podfile`, `pubspec.yaml`, `metro.config.js` — not by counting `.kt` or `.swift` files, which are written for servers too. When those markers are there, Semgrep also runs the mobile rule packs (`p/mobsfscan`, `p/kotlin`, `p/swift`, `p/react-native`).
+An Android, iOS, Flutter or React Native tree is recognised by the files its toolchain requires — `AndroidManifest.xml`, `gradlew`, `Info.plist`, `Podfile`, `pubspec.yaml`, `metro.config.js` — not by counting `.kt` or `.swift` files, which are written for servers too. When those markers are there, Semgrep also runs the mobile rule packs: `p/mobsfscan` with `p/kotlin` for Android and `p/swift` for iOS, and `p/react` for React Native. The registry has no Dart or Flutter pack, so a Flutter app's own code is read by the general packs, and its Android and iOS sides by the ones above.
 
 Those packs read code well, but say nothing about the files that configure the platform itself — the Android manifest and the iOS `Info.plist`, where an app declares whether it trusts plain HTTP, ships debuggable, or exempts a domain from App Transport Security. OpenSAST carries eight rules for those:
 
@@ -668,6 +669,35 @@ expiry (90 days unless you change it), and the dashboard hands you the exact
 line to paste into `.opensast-ignore`. It does not write the file itself:
 accepting risk is a change to the repository, and it should arrive as one.
 
+## With no network
+
+Three engines normally reach out mid-scan: Semgrep for its rule packs, Trivy
+for its vulnerability database, OSV-Scanner for the OSV records. Fetch all of
+it once, while there is a network:
+
+```bash
+opensast offline prepare ~/code/payments-api   # images, rule packs, Trivy and OSV data
+opensast offline status                        # what is prepared, and how old it is
+```
+
+Then scan with nothing reaching the network at all:
+
+```bash
+opensast scan ~/code/payments-api --offline     # or OPENSAST_OFFLINE=1
+```
+
+Every analyzer runs with `--network none`: Semgrep reads the cached packs,
+Trivy its prepared database with every update and lookup switched off, and
+OSV-Scanner its local databases. `--image` works offline too. If anything a
+scan needs is missing — an image, a pack, a database — it stops before the
+first container starts and lists all of it, instead of failing inside one.
+Data older than a week gets a warning, because advisories published since
+are not being checked.
+
+OSV-Scanner keeps one database per ecosystem and downloads only those it sees,
+so pass `prepare` a repository of each kind you will scan offline — a Python
+and a Node project, say. SonarQube needs no internet, only its own server.
+
 ## In CI
 
 The action installs the release binary it is pinned to, checks its SHA-256,
@@ -803,7 +833,8 @@ Please read this before deploying it for a team.
   for the image scan at all.
 - **Scanners run with `--network none`** except Semgrep (fetches rule packs),
   Trivy and OSV-Scanner (fetch vulnerability data) and the Sonar scanner (talks to the
-  server).
+  server). With `--offline`, those three do not either: they read what
+  `opensast offline prepare` fetched.
 - **Secrets are redacted** before they reach the report or the database. Note
   that a finding still tells you a secret exists and where — treat the database
   and reports as sensitive.
@@ -826,8 +857,9 @@ Found a vulnerability in OpenSAST itself? See [SECURITY.md](SECURITY.md).
 - **SonarQube needs a server**, so the `sonar` engine does not work in a
   throwaway CI runner without one. The other six engines do.
 - **Semgrep, Trivy and OSV-Scanner need network access** to fetch rules, the CVE
-  database and the OSV records.
-  Fully air-gapped use needs locally mirrored rulesets.
+  database and the OSV records — unless you prepare them first and scan with
+  `--offline` (see [With no network](#with-no-network)). An offline scan is
+  only as current as the last `prepare`.
 - **First run is slow**: `opensast setup` downloads about 7 GB — roughly 4 GB of
   analyzer images and 2.9 GB of SonarQube and Postgres — and then waits while
   Elasticsearch builds its indices. Later runs reuse all of it; `opensast doctor`
