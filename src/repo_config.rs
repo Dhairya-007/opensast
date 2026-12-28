@@ -46,6 +46,7 @@ pub struct RepoConfig {
     pub exclude_paths: Option<Vec<String>>,
     /// Shorthand for a gate that fails at this severity and above.
     pub fail_on: Option<String>,
+    pub licenses: Option<crate::config::LicensePolicy>,
     /// Count only findings the baseline does not already hold.
     pub new_only: Option<bool>,
     pub gate: Option<RepoGate>,
@@ -68,6 +69,7 @@ pub struct RepoGate {
     pub secret: Option<RepoLimits>,
     pub dependency: Option<RepoLimits>,
     pub misconfig: Option<RepoLimits>,
+    pub license: Option<RepoLimits>,
     pub code: Option<RepoLimits>,
 }
 
@@ -79,11 +81,12 @@ impl RepoGate {
             || self.low.is_some()
     }
 
-    fn categories(&self) -> [(&'static str, Option<&RepoLimits>); 4] {
+    fn categories(&self) -> [(&'static str, Option<&RepoLimits>); 5] {
         [
             ("secret", self.secret.as_ref()),
             ("dependency", self.dependency.as_ref()),
             ("misconfig", self.misconfig.as_ref()),
+            ("license", self.license.as_ref()),
             ("code", self.code.as_ref()),
         ]
     }
@@ -198,6 +201,9 @@ impl RepoConfig {
         }
         if let Some(v) = self.exclude_paths {
             cfg.exclude_paths = v;
+        }
+        if let Some(v) = self.licenses {
+            cfg.licenses = v;
         }
         // Any gate policy in the file replaces the machine's whole gate, so a
         // repository is never judged by a mix of its rules and someone else's.

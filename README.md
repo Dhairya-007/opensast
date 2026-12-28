@@ -124,6 +124,61 @@ versions they know, accepted findings are left out, and the same version
 pinned in two lockfiles is one line. The scan summary points at the plan, the
 HTML report opens with it, and `--json` carries it as `upgrades`.
 
+### Licenses your project cannot ship
+
+A dependency under a license the project cannot accept is as much a blocker as
+a CVE, and is usually found later. Give the repository a policy and Trivy's
+license scanner runs with everything else:
+
+```toml
+# .opensast.toml
+[licenses]
+deny  = ["AGPL-*", "SSPL-*", "category:restricted"]
+allow = ["LGPL-2.1-only"]      # cleared by legal, TICKET-310
+```
+
+```
+critical trivy     agpl-widget is licensed AGPL-3.0-only
+           package-lock.json (license:AGPL-3.0-only)
+```
+
+Patterns are case-insensitive globs over SPDX ids; `category:forbidden`,
+`category:restricted` and `category:reciprocal` match Trivy's own
+classification. `allow` wins over `deny`. A denied license is a `critical`
+finding in the `license` category, so `[gate.license]` can set its own bar and
+`rule:license:GPL-3.0-only` in `.opensast-ignore` accepts one. A license the
+policy does not deny is not reported at all.
+
+Without a `[licenses]` policy nothing is checked: what is acceptable depends on
+what the project is, and no default fits an AGPL project and a proprietary one
+alike. Licenses come from what the tree records — `node_modules`, lockfiles
+that carry them such as `package-lock.json`, installed Python and Java
+packages. A `requirements.txt` names no licenses, so nothing is reported for it.
+
+### Findings by OWASP Top 10
+
+```bash
+opensast report 643dab2bd805 --format owasp
+```
+
+The output has this shape (the counts here are illustrative):
+
+```
+| Category | Critical | High | Medium | Low | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| A01 Broken Access Control | · | 2 | 1 | · | **3** |
+| A03 Injection | 1 | 4 | · | · | **5** |
+| A06 Vulnerable and Outdated Components | 6 | 24 | 38 | 10 | **78** |
+…
+```
+
+A finding is placed by the OWASP tag its engine gave it, else by its CWE through
+[the official 2021 mapping](https://top10.owasp.org/2021/), else by what it is
+— a vulnerable dependency is A06, a committed secret A07, a misconfiguration
+A05. Some CWEs are mapped to two categories and count in both. The same table
+is in the HTML report. An empty row means nothing was reported there, not that
+the category was proven absent.
+
 ### A bill of materials from the same tree
 
 ```console
@@ -282,7 +337,7 @@ the analysis token, in `.opensast/config.json` (mode 600).
 | `opensast serve [--bind ADDR]` | Serve the dashboard |
 | `opensast scans` | List recorded scans |
 | `opensast fixes [<id>] [--json]` | Plan dependency upgrades from a scan: one line per package, with the version that fixes it |
-| `opensast report <id> --format sarif\|html` | Re-export a stored scan |
+| `opensast report <id> --format sarif\|html\|owasp` | Re-export a stored scan; `owasp` is a Markdown table by OWASP Top 10 category |
 | `opensast sbom <path> [--format cyclonedx\|spdx]` | Write a bill of materials |
 | `opensast explain <scan-id>` | Ask Claude what the worst findings mean and how to fix them (needs `ANTHROPIC_API_KEY`) |
 | `opensast engines` | Show what each engine contributes |

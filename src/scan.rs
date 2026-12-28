@@ -232,6 +232,22 @@ pub async fn run(
         }
     }
 
+    let licenses_seen = all
+        .iter()
+        .filter(|f| f.category == Category::License)
+        .count();
+    apply_license_policy(&mut all, &cfg.licenses);
+    let denied = all
+        .iter()
+        .filter(|f| f.category == Category::License)
+        .count();
+    if !cfg.licenses.is_empty() {
+        log(&format!(
+            "license policy: {licenses_seen} license(s) identified, {denied} denied"
+        ))
+        .await;
+    }
+
     let before = all.len();
     let mut merged = merge(all);
     if before != merged.len() {
@@ -442,6 +458,40 @@ pub fn merge(findings: Vec<Finding>) -> Vec<Finding> {
     correlate_secrets(&mut out);
     sort_findings(&mut out);
     out
+}
+
+/// Keeps the license findings the policy denies, at critical, and drops the
+/// rest: a permitted license is not a finding, it is a fact.
+pub fn apply_license_policy(findings: &mut Vec<Finding>, policy: &crate::config::LicensePolicy) {
+    findings.retain_mut(|f| {
+        if f.category != Category::License {
+            return true;
+        }
+        let license = f.rule_id.strip_prefix("license:").unwrap_or(&f.rule_id);
+        let Some(pattern) = policy.denies(license, &f.description) else {
+            return false;
+        };
+        let pattern = pattern.to_string();
+        // Trivy's severity said how restrictive the license is in general;
+        // the policy has now said it is not acceptable here, which is the
+        // stronger statement.
+        f.severity = crate::model::Severity::Critical;
+        let trivy_class = std::mem::take(&mut f.description);
+        f.description = format!(
+            "Denied by the license policy (`{pattern}`). Trivy classifies {license} as {}.",
+            if trivy_class.is_empty() {
+                "unknown"
+            } else {
+                &trivy_class
+            }
+        );
+        f.remediation = Some(
+            "Replace the dependency, obtain it under another license, or add an `allow` \
+             exception with the reason if legal has cleared it."
+                .into(),
+        );
+        true
+    });
 }
 
 /// Trivy and OSV can each know fixes the other does not: keep the union, so
@@ -696,6 +746,51 @@ mod tests {
         ]);
         assert!(r.contains("2 engine(s)"), "{r}");
         assert!(r.contains("(sonar, trivy)"), "{r}");
+    }
+
+    fn license(name: &str, class: &str) -> Finding {
+        let mut x = f(EngineId::Trivy, Severity::Low, &format!("lic-{name}"));
+        x.category = Category::License;
+        x.rule_id = format!("license:{name}");
+        x.description = class.into();
+        x
+    }
+
+    #[test]
+    fn the_license_policy_keeps_only_what_it_denies() {
+        let policy = crate::config::LicensePolicy {
+            deny: vec!["AGPL-*".into(), "category:restricted".into()],
+            allow: vec!["LGPL-2.1-only".into()],
+        };
+        let mut all = vec![
+            license("AGPL-3.0-only", "forbidden"),
+            license("GPL-3.0-or-later", "restricted"),
+            license("LGPL-2.1-only", "restricted"),
+            license("MIT", "notice"),
+            f(EngineId::Semgrep, Severity::Low, "code-stays"),
+        ];
+        apply_license_policy(&mut all, &policy);
+        let kept: Vec<_> = all.iter().map(|x| x.rule_id.as_str()).collect();
+        assert_eq!(
+            kept,
+            vec!["license:AGPL-3.0-only", "license:GPL-3.0-or-later", "r"]
+        );
+        assert_eq!(all[0].severity, Severity::Critical);
+        assert!(
+            all[1].description.contains("category:restricted"),
+            "{}",
+            all[1].description
+        );
+    }
+
+    #[test]
+    fn license_patterns_ignore_case() {
+        let policy = crate::config::LicensePolicy {
+            deny: vec!["gpl-*".into()],
+            allow: vec![],
+        };
+        assert!(policy.denies("GPL-3.0-only", "restricted").is_some());
+        assert!(policy.denies("AGPL-3.0-only", "forbidden").is_none());
     }
 
     #[test]

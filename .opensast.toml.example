@@ -21,7 +21,7 @@ fail_on = "high"
 # Count only findings that earlier scans (or --baseline) had not seen.
 # new_only = true
 
-# A category can have its own bar: secret, dependency, misconfig or code.
+# A category can have its own bar: secret, dependency, misconfig, license or code.
 # These sit beside a top-level fail_on. An empty table never fails.
 # [gate.secret]
 # fail_on = "low"
@@ -31,6 +31,13 @@ fail_on = "high"
 
 # Semgrep registry packs or rule URLs, in addition to .opensast/rules/.
 semgrep_rules = ["p/security-audit", "p/secrets", "p/owasp-top-ten"]
+
+# Dependency licenses that fail the build. Globs over SPDX ids, case-insensitive;
+# category:forbidden / restricted / reciprocal match Trivy's classification.
+# allow wins over deny. Without this table, licenses are not checked.
+# [licenses]
+# deny = ["AGPL-*", "SSPL-*", "category:restricted"]
+# allow = ["LGPL-2.1-only"]
 
 # SonarQube issue types to report. Code smells are off by default.
 # sonar_types = ["VULNERABILITY", "BUG"]

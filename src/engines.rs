@@ -464,12 +464,19 @@ impl Engine for Trivy {
     }
 
     fn plan(&self, cfg: &Config, _survey: &Survey) -> Plan {
+        // Licenses only when there is a policy to judge them by: without one,
+        // every MIT dependency would be a finding nobody can act on.
+        let scanners = if cfg.licenses.is_empty() {
+            "vuln,misconfig"
+        } else {
+            "vuln,misconfig,license"
+        };
         Plan {
             image: cfg.images.trivy.clone(),
             args: vec![
                 "filesystem".into(),
                 "--scanners".into(),
-                "vuln,misconfig".into(),
+                scanners.into(),
                 "--format".into(),
                 "json".into(),
                 "--output".into(),
@@ -526,6 +533,37 @@ impl Engine for Trivy {
                     fixed,
                 });
                 out.push(finish(f));
+            }
+
+            // Every license Trivy identified, at Trivy's own severity. Which of
+            // these are findings is the policy's call, made in
+            // `scan::apply_license_policy`; the parser only records them.
+            for lic in res["Licenses"].as_array().into_iter().flatten() {
+                let name = lic["Name"].as_str().unwrap_or("unknown");
+                let pkg = lic["PkgName"].as_str().unwrap_or_default();
+                let file = rel(lic["FilePath"].as_str().unwrap_or(&target));
+                let mut f = base(
+                    EngineId::Trivy,
+                    Severity::parse(lic["Severity"].as_str().unwrap_or("UNKNOWN")),
+                    file.clone(),
+                    0,
+                );
+                f.rule_id = format!("license:{name}");
+                f.title = if pkg.is_empty() {
+                    format!("{file} is licensed {name}")
+                } else {
+                    format!("{pkg} is licensed {name}")
+                };
+                // Trivy's classification (forbidden, restricted, reciprocal,
+                // notice…), which `category:` patterns in the policy match.
+                f.description = lic["Category"].as_str().unwrap_or_default().to_string();
+                f.reference = lic["Link"]
+                    .as_str()
+                    .filter(|l| !l.is_empty())
+                    .map(String::from);
+                f.category = Category::License;
+                f.fingerprint = crate::model::fingerprint_of(&["license", &file, pkg, name]);
+                out.push(f);
             }
 
             for mis in res["Misconfigurations"].as_array().into_iter().flatten() {
@@ -1220,6 +1258,48 @@ mod tests {
             f[1].package.is_none(),
             "a misconfiguration is not about a package"
         );
+    }
+
+    /// Captured from `trivy fs --scanners license --format json` (Trivy 0.69.3;
+    /// the 0.57 binaries are no longer published) on an npm tree with
+    /// AGPL, GPL, LGPL, MPL and MIT dependencies.
+    const TRIVY_LICENSES: &str = r#"{"SchemaVersion":2,"Results":[
+      {"Target":"package-lock.json","Class":"license","Licenses":[
+        {"Severity":"CRITICAL","Category":"forbidden","PkgName":"agpl-widget","FilePath":"package-lock.json","Name":"AGPL-3.0-only","Text":"","Confidence":1,"Link":""},
+        {"Severity":"HIGH","Category":"restricted","PkgName":"gpl-helper","FilePath":"package-lock.json","Name":"GPL-3.0-or-later","Text":"","Confidence":1,"Link":""},
+        {"Severity":"LOW","Category":"notice","PkgName":"left-pad","FilePath":"package-lock.json","Name":"MIT","Text":"","Confidence":1,"Link":""},
+        {"Severity":"HIGH","Category":"restricted","PkgName":"lgpl-codec","FilePath":"package-lock.json","Name":"LGPL-2.1-only","Text":"","Confidence":1,"Link":""},
+        {"Severity":"MEDIUM","Category":"reciprocal","PkgName":"mpl-thing","FilePath":"package-lock.json","Name":"MPL-2.0","Text":"","Confidence":1,"Link":""}]}]}"#;
+
+    #[test]
+    fn parses_trivy_licenses_without_collapsing_them() {
+        let f = Trivy.parse(TRIVY_LICENSES).unwrap();
+        assert_eq!(f.len(), 5);
+        assert!(f.iter().all(|x| x.category == Category::License));
+        assert_eq!(f[0].title, "agpl-widget is licensed AGPL-3.0-only");
+        assert_eq!(f[0].description, "forbidden");
+        // The rule-based fingerprint keeps only the text after the last dot, so
+        // AGPL-3.0-only and GPL-3.0-only would both become `0-only`. Every one
+        // here must stay distinct.
+        let fps: std::collections::HashSet<_> = f.iter().map(|x| &x.fingerprint).collect();
+        assert_eq!(fps.len(), 5);
+    }
+
+    #[test]
+    fn licenses_are_scanned_only_under_a_policy() {
+        let mut cfg = Config::default();
+        let survey = Survey::default();
+        assert!(Trivy
+            .plan(&cfg, &survey)
+            .args
+            .iter()
+            .any(|a| a == "vuln,misconfig"));
+        cfg.licenses.deny = vec!["AGPL-*".into()];
+        assert!(Trivy
+            .plan(&cfg, &survey)
+            .args
+            .iter()
+            .any(|a| a == "vuln,misconfig,license"));
     }
 
     #[test]

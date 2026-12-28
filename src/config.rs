@@ -47,6 +47,53 @@ pub struct Config {
     /// `suppress::DEFAULT_EXCLUDED_DIRS`.
     #[serde(default = "default_exclude_paths")]
     pub exclude_paths: Vec<String>,
+    /// Which dependency licenses fail the build. Empty means licenses are not
+    /// checked at all, which is the default: what is acceptable depends on
+    /// what the project is, and no default fits an AGPL project and a
+    /// proprietary one alike.
+    #[serde(default, skip_serializing_if = "LicensePolicy::is_empty")]
+    pub licenses: LicensePolicy,
+}
+
+/// License patterns are globs over SPDX ids, case-insensitive: `GPL-*`,
+/// `AGPL-3.0-only`. `category:forbidden` and `category:restricted` match
+/// Trivy's own classification. `allow` wins over `deny`, for exceptions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LicensePolicy {
+    #[serde(default)]
+    pub deny: Vec<String>,
+    #[serde(default)]
+    pub allow: Vec<String>,
+}
+
+impl LicensePolicy {
+    pub fn is_empty(&self) -> bool {
+        self.deny.is_empty()
+    }
+
+    fn matches(pattern: &str, license: &str, trivy_category: &str) -> bool {
+        let p = pattern.trim().to_ascii_lowercase();
+        match p.strip_prefix("category:") {
+            Some(cat) => cat.trim() == trivy_category.to_ascii_lowercase(),
+            None => crate::suppress::glob_match(&p, &license.to_ascii_lowercase()),
+        }
+    }
+
+    /// The `deny` pattern this license falls under, unless `allow` exempts it.
+    pub fn denies(&self, license: &str, trivy_category: &str) -> Option<&str> {
+        if self
+            .allow
+            .iter()
+            .any(|p| Self::matches(p, license, trivy_category))
+        {
+            return None;
+        }
+        self.deny
+            .iter()
+            .find(|p| Self::matches(p, license, trivy_category))
+            .map(String::as_str)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +178,7 @@ impl Default for Config {
             semgrep_rules: default_semgrep_rules(),
             images: default_images(),
             exclude_paths: default_exclude_paths(),
+            licenses: LicensePolicy::default(),
         }
     }
 }
